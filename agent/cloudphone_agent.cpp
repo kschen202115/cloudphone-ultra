@@ -589,7 +589,7 @@ private:
 // Minimal HTTP/1.1 server (POSIX sockets, one request per connection)
 // ---------------------------------------------------------------------------
 struct HttpHandlers {
-    std::function<std::string(const std::string& offer_sdp, std::string& error)> on_offer;
+    std::function<std::string(const std::string& offer_sdp, const std::string& turn_pass, std::string& error)> on_offer;
     std::function<std::string()> on_status_json;
     std::function<std::string()> on_index_html;
 };
@@ -724,6 +724,7 @@ private:
         if (qpos != std::string::npos) path = path.substr(0, qpos);
 
         size_t content_length = 0;
+        std::string turn_pass_hdr;
         {
             size_t pos = line_end == std::string::npos ? head.size() : line_end + 2;
             while (pos < head.size()) {
@@ -735,7 +736,9 @@ private:
                     std::string key = ToLower(line.substr(0, colon));
                     std::string val = line.substr(colon + 1);
                     while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
+                    while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) val.pop_back();
                     if (key == "content-length") content_length = static_cast<size_t>(strtoull(val.c_str(), nullptr, 10));
+                    else if (key == "x-turn-password") turn_pass_hdr = val;
                 }
                 pos = eol + 2;
             }
@@ -782,11 +785,15 @@ private:
             std::string error;
             std::string answer;
             try {
-                answer = handlers_.on_offer(body, error);
+                answer = handlers_.on_offer(body, turn_pass_hdr, error);
             } catch (const std::exception& e) {
                 error = e.what();
             } catch (...) {
                 error = "unknown exception";
+            }
+            if (error == "unauthorized") {
+                SendResponse(fd, 401, "Unauthorized", "text/plain", "invalid TURN password\n");
+                return;
             }
             if (answer.empty()) {
                 SendResponse(fd, 500, "Internal Server Error", "text/plain",
@@ -887,8 +894,8 @@ public:
 
         // 7. HTTP signaling.
         HttpHandlers handlers;
-        handlers.on_offer = [this](const std::string& offer, std::string& err) {
-            return HandleOffer(offer, err);
+        handlers.on_offer = [this](const std::string& offer, const std::string& turn_pass, std::string& err) {
+            return HandleOffer(offer, turn_pass, err);
         };
         handlers.on_status_json = [this]() { return StatusJson(); };
         handlers.on_index_html = [this]() { return LoadIndexHtml(); };
@@ -1049,14 +1056,15 @@ private:
             if (session_) track_open = session_->track_open.load();
         }
         char buf[512];
+        bool auth_required = !DisabledValue(cfg_.turn_pass);
         snprintf(buf, sizeof(buf),
-                 "{\"status\":\"ok\",\"seq\":%llu,\"width\":%d,\"height\":%d,"
+                 "{\"status\":\"ok\",\"seq\":%llu,\"width\":%d,\"height\":%d,\"fps\":%d,"
                  "\"frames_encoded\":%llu,\"frames_sent\":%llu,\"track_open\":%s,"
-                 "\"uinput\":%s}",
-                 static_cast<unsigned long long>(seq), shm_w_, shm_h_,
+                 "\"uinput\":%s,\"auth_required\":%s}",
+                 static_cast<unsigned long long>(seq), shm_w_, shm_h_, cfg_.fps,
                  static_cast<unsigned long long>(frames_encoded_.load()),
                  static_cast<unsigned long long>(frames_sent_.load()), track_open ? "true" : "false",
-                 touch_.valid() ? "true" : "false");
+                 touch_.valid() ? "true" : "false", auth_required ? "true" : "false");
         return std::string(buf);
     }
 
@@ -1188,7 +1196,11 @@ private:
 
     // Full signaling handshake: SDP offer -> libdatachannel answer with ICE
     // candidates gathered (non-trickle POST /offer).
-    std::string HandleOffer(const std::string& offer_sdp, std::string& error) {
+    std::string HandleOffer(const std::string& offer_sdp, const std::string& turn_pass, std::string& error) {
+        if (!DisabledValue(cfg_.turn_pass) && turn_pass != cfg_.turn_pass) {
+            error = "unauthorized";
+            return "";
+        }
         try {
             rtc::Description offer(offer_sdp, "offer");
             OfferVideo ov;

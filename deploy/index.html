@@ -20,6 +20,11 @@
       object-fit: contain;
     }
     .bar { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    .auth-row { display: flex; gap: 8px; align-items: center; justify-content: center; flex-wrap: wrap; }
+    input[type="password"] {
+      padding: 6px 10px; border-radius: 6px; border: 1px solid #444;
+      background: #1a1a1a; color: #eee; font-size: 13px; width: 220px;
+    }
     button {
       padding: 7px 14px; cursor: pointer; border-radius: 6px;
       border: 1px solid #444; background: #222; color: #eee; font-size: 14px;
@@ -33,6 +38,10 @@
   <h1>CloudPhone Ultra · <span id="spec-label">720×1280 @ 25fps</span></h1>
   <video id="screen" autoplay playsinline muted></video>
   <div id="status">未连接</div>
+  <div class="auth-row">
+    <input id="turn-pass" type="password" placeholder="输入 TURN 密码解锁连接" autocomplete="current-password">
+    <button id="btn-unlock" type="button">连接</button>
+  </div>
   <div class="bar">
     <button id="btn-back" type="button">返回</button>
     <button id="btn-home" type="button">主页</button>
@@ -75,7 +84,11 @@
     const video = document.getElementById("screen");
     const statusEl = document.getElementById("status");
     const specLabelEl = document.getElementById("spec-label");
+    const passInput = document.getElementById("turn-pass");
+    const unlockBtn = document.getElementById("btn-unlock");
     let W = CONFIG.W, H = CONFIG.H;
+    let turnPassword = sessionStorage.getItem("cloudphone_turn_pass") || "";
+    if (passInput && turnPassword) passInput.value = turnPassword;
 
     let pc = null;
     let dc = null;
@@ -107,13 +120,14 @@
       const list = [];
       if (CONFIG.STUN) list.push({ urls: CONFIG.STUN });
       const host = PAGE_HOST;
+      const cred = turnPassword || CONFIG.TURN_PASS;
       list.push({
         urls: [
           `turn:${host}:${CONFIG.TURN_PORT}?transport=udp`,
           `turn:${host}:${CONFIG.TURN_PORT}?transport=tcp`
         ],
         username: CONFIG.TURN_USER,
-        credential: CONFIG.TURN_PASS
+        credential: cred
       });
       return list;
     }
@@ -146,10 +160,27 @@
       }
     }
 
+    async function syncSpecFromHealthz() {
+      try {
+        const r = await fetch(`${SIGNAL_BASE}/healthz`, { cache: "no-store" });
+        if (!r.ok) return;
+        const j = await r.json();
+        const w = j.width || W;
+        const h = j.height || H;
+        const fps = j.fps || 25;
+        W = w; H = h;
+        if (specLabelEl) specLabelEl.textContent = `${w}×${h} @ ${fps}fps`;
+      } catch (e) {}
+    }
+
     async function connect() {
       const session = ++currentSession;
       cleanupPeer();
-      setStatus("创建 WebRTC 会话…");
+      await syncSpecFromHealthz();
+      if (!turnPassword) {
+        setStatus("请输入 TURN 密码后点击连接");
+        return;
+      }
       video.srcObject = null;
 
       const peer = new RTCPeerConnection({
@@ -224,11 +255,20 @@
         setStatus("发送 offer 并等待 answer…");
         const res = await fetch(`${SIGNAL_BASE}/offer`, {
           method: "POST",
-          headers: { "Content-Type": "application/sdp" },
+          headers: {
+            "Content-Type": "application/sdp",
+            "X-Turn-Password": turnPassword
+          },
           body: sdp
         });
         if (session !== currentSession) return;
         const text = await res.text();
+        if (res.status === 401) {
+          sessionStorage.removeItem("cloudphone_turn_pass");
+          turnPassword = "";
+          setStatus("TURN 密码错误，请重新输入");
+          return;
+        }
         if (!res.ok) throw new Error(`/offer HTTP ${res.status}: ${text.trim()}`);
         await peer.setRemoteDescription({ type: "answer", sdp: text });
         if (session !== currentSession) return;
@@ -304,12 +344,21 @@
     window.addEventListener("blur", () => releasePointer(null));
     document.addEventListener("visibilitychange", () => { if (document.hidden) releasePointer(null); });
 
+    function submitPasswordAndConnect() {
+      turnPassword = (passInput ? passInput.value : "").trim();
+      if (turnPassword) sessionStorage.setItem("cloudphone_turn_pass", turnPassword);
+      else sessionStorage.removeItem("cloudphone_turn_pass");
+      connect();
+    }
+    unlockBtn.addEventListener("click", submitPasswordAndConnect);
+    passInput.addEventListener("keydown", (e) => { if (e.key === "Enter") submitPasswordAndConnect(); });
+
     document.getElementById("btn-back").addEventListener("click", () => sendKey(158));
     document.getElementById("btn-home").addEventListener("click", () => sendKey(172));
     document.getElementById("btn-recents").addEventListener("click", () => sendKey(580));
     document.getElementById("btn-reconnect").addEventListener("click", () => connect());
 
-    connect();
+    syncSpecFromHealthz().then(() => { if (turnPassword) connect(); else setStatus("请输入 TURN 密码后点击连接"); });
   </script>
 </body>
 </html>
