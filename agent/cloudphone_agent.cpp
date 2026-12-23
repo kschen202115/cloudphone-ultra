@@ -1136,8 +1136,9 @@ private:
         }
         return false;
     }
+};
 
-    struct OfferVideo {
+struct OfferVideo {
 
     static std::string ToLowerStr(std::string s) {
         for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
@@ -1369,7 +1370,7 @@ private:
                 auto audio_track = pc->addTrack(audio);
                 auto audio_rtp_cfg = std::make_shared<rtc::RtpPacketizationConfig>(
                     audio_ssrc, cname, static_cast<uint8_t>(oa.pt),
-                    rtc::OpusRtpPacketizer::defaultClockRate);
+                    rtc::OpusRtpPacketizer::DefaultClockRate);
                 auto audio_pkt = std::make_shared<rtc::OpusRtpPacketizer>(audio_rtp_cfg);
                 audio_pkt->addToChain(std::make_shared<rtc::RtcpSrReporter>(audio_rtp_cfg));
                 audio_track->setMediaHandler(audio_pkt);
