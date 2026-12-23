@@ -904,6 +904,153 @@ private:
 // ---------------------------------------------------------------------------
 // Session + Agent
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// High-quality stateful windowed-sinc audio resampler (zero external deps).
+// Handles arbitrary src_rate -> dst_rate (e.g. Android 44100 Hz -> Opus 48000 Hz)
+// across packet boundaries with no clicks, pitch shift, or buffer underruns.
+// ---------------------------------------------------------------------------
+class StreamingResampler {
+public:
+    static constexpr int kHalfTaps = 8;        // 16-tap Blackman-windowed sinc
+    static constexpr int kTaps = kHalfTaps * 2;
+    static constexpr int kPhases = 256;
+
+    StreamingResampler(int dst_rate, int dst_ch)
+        : dst_rate_(dst_rate), dst_ch_(dst_ch) {}
+
+    void Reset() {
+        cur_src_rate_ = 0;
+        hist_.clear();
+        pos_ = 0.0;
+        step_ = 1.0;
+    }
+
+    void Process(int src_rate, int src_ch, const int16_t* samples, size_t src_frames,
+                 std::vector<int16_t>& out) {
+        if (src_frames == 0 || src_rate <= 0 || src_ch <= 0) return;
+
+        // Fast path: identical sample rate.
+        if (src_rate == dst_rate_) {
+            if (cur_src_rate_ != src_rate) {
+                cur_src_rate_ = src_rate;
+                hist_.clear();
+                pos_ = 0.0;
+            }
+            if (src_ch == dst_ch_) {
+                out.insert(out.end(), samples, samples + src_frames * static_cast<size_t>(dst_ch_));
+            } else {
+                out.reserve(out.size() + src_frames * static_cast<size_t>(dst_ch_));
+                for (size_t f = 0; f < src_frames; ++f) {
+                    for (int c = 0; c < dst_ch_; ++c) {
+                        int sc = (c < src_ch) ? c : 0;
+                        out.push_back(samples[f * static_cast<size_t>(src_ch) + static_cast<size_t>(sc)]);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (cur_src_rate_ != src_rate) {
+            Configure(src_rate);
+        }
+
+        const size_t ch = static_cast<size_t>(dst_ch_);
+        const size_t prev_frames = hist_.size() / ch;
+        hist_.resize((prev_frames + src_frames) * ch);
+        float* dst_p = hist_.data() + prev_frames * ch;
+        for (size_t f = 0; f < src_frames; ++f) {
+            const int16_t* sp = samples + f * static_cast<size_t>(src_ch);
+            for (int c = 0; c < dst_ch_; ++c) {
+                int sc = (c < src_ch) ? c : 0;
+                dst_p[f * ch + static_cast<size_t>(c)] = static_cast<float>(sp[sc]);
+            }
+        }
+
+        const size_t total_frames = hist_.size() / ch;
+        const size_t est_out = static_cast<size_t>(static_cast<double>(src_frames) / step_) + 4;
+        out.reserve(out.size() + est_out * ch);
+
+        while (pos_ + static_cast<double>(kHalfTaps) < static_cast<double>(total_frames)) {
+            const size_t idx = static_cast<size_t>(pos_);
+            const double frac = pos_ - static_cast<double>(idx);
+            const double p_scaled = frac * static_cast<double>(kPhases);
+            int p0 = static_cast<int>(p_scaled);
+            if (p0 < 0) p0 = 0;
+            if (p0 >= kPhases) p0 = kPhases - 1;
+            const float alpha = static_cast<float>(p_scaled - static_cast<double>(p0));
+            const float* w0 = table_.data() + static_cast<size_t>(p0) * kTaps;
+            const float* w1 = table_.data() + static_cast<size_t>(p0 + 1) * kTaps;
+            const size_t base = idx - static_cast<size_t>(kHalfTaps - 1);
+
+            for (size_t c = 0; c < ch; ++c) {
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+                for (int t = 0; t < kTaps; ++t) {
+                    const float s = hist_[(base + static_cast<size_t>(t)) * ch + c];
+                    acc0 += s * w0[t];
+                    acc1 += s * w1[t];
+                }
+                float v = acc0 + alpha * (acc1 - acc0);
+                if (v > 32767.0f) v = 32767.0f;
+                else if (v < -32768.0f) v = -32768.0f;
+                out.push_back(static_cast<int16_t>(lrintf(v)));
+            }
+            pos_ += step_;
+        }
+
+        const size_t idx_after = static_cast<size_t>(pos_);
+        if (idx_after > static_cast<size_t>(kHalfTaps - 1)) {
+            const size_t consume = idx_after - static_cast<size_t>(kHalfTaps - 1);
+            hist_.erase(hist_.begin(), hist_.begin() + static_cast<ptrdiff_t>(consume * ch));
+            pos_ -= static_cast<double>(consume);
+        }
+    }
+
+private:
+    void Configure(int src_rate) {
+        cur_src_rate_ = src_rate;
+        step_ = static_cast<double>(src_rate) / static_cast<double>(dst_rate_);
+        const double cutoff = (dst_rate_ >= src_rate)
+                                  ? 0.92
+                                  : (0.92 * static_cast<double>(dst_rate_) / static_cast<double>(src_rate));
+        // kPhases + 1 rows so linear interpolation between p0 and p0+1 is always valid.
+        table_.assign(static_cast<size_t>(kPhases + 1) * kTaps, 0.0f);
+        for (int p = 0; p <= kPhases; ++p) {
+            const double frac = static_cast<double>(p) / static_cast<double>(kPhases);
+            double sum = 0.0;
+            double tmp[kTaps];
+            for (int t = 0; t < kTaps; ++t) {
+                const int k = t - (kHalfTaps - 1);  // -(kHalfTaps-1) .. +kHalfTaps
+                const double x = static_cast<double>(k) - frac;
+                const double arg = cutoff * x;
+                const double sinc = (fabs(arg) < 1e-9) ? 1.0 : (sin(M_PI * arg) / (M_PI * arg));
+                const double u = (x + static_cast<double>(kHalfTaps)) / static_cast<double>(kTaps);
+                double win = 0.0;
+                if (u >= 0.0 && u <= 1.0) {
+                    win = 0.42 - 0.5 * cos(2.0 * M_PI * u) + 0.08 * cos(4.0 * M_PI * u);
+                }
+                tmp[t] = sinc * win;
+                sum += tmp[t];
+            }
+            const double inv = (fabs(sum) > 1e-9) ? (1.0 / sum) : 1.0;
+            float* row = table_.data() + static_cast<size_t>(p) * kTaps;
+            for (int t = 0; t < kTaps; ++t) {
+                row[t] = static_cast<float>(tmp[t] * inv);
+            }
+        }
+        hist_.assign(static_cast<size_t>(kHalfTaps - 1) * static_cast<size_t>(dst_ch_), 0.0f);
+        pos_ = static_cast<double>(kHalfTaps - 1);
+    }
+
+    int dst_rate_ = 48000;
+    int dst_ch_ = 2;
+    int cur_src_rate_ = 0;
+    double step_ = 1.0;
+    double pos_ = 0.0;
+    std::vector<float> table_;
+    std::vector<float> hist_;
+};
+
 struct Session {
     std::string id;
     std::shared_ptr<rtc::PeerConnection> pc;
@@ -912,11 +1059,15 @@ struct Session {
     std::shared_ptr<rtc::RtcpSrReporter> sr_reporter;
     std::shared_ptr<rtc::Track> audio_track;
     std::shared_ptr<rtc::RtpPacketizationConfig> audio_rtp_config;
+    std::shared_ptr<rtc::RtcpSrReporter> audio_sr_reporter;
     std::atomic<bool> track_open{false};
     std::atomic<bool> audio_track_open{false};
     std::atomic<bool> closed{false};
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_sr_time = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_audio_sr_time = std::chrono::steady_clock::now();
+    uint32_t audio_rtp_timestamp = 0;
+    bool audio_rtp_ts_init = false;
     std::atomic<uint64_t> frames_sent{0};
     std::atomic<uint64_t> audio_frames_sent{0};
     std::mutex audio_mutex;
@@ -1193,7 +1344,7 @@ private:
         std::string sock_path;
         int sample_rate = 48000;
         int channels = 2;
-        int bitrate_kbps = 64;
+        int bitrate_kbps = 96;
         int tone_hz = 0;
         bool enabled = false;
     };
@@ -1488,7 +1639,8 @@ private:
                     audio_ssrc, cname, static_cast<uint8_t>(oa.pt),
                     rtc::OpusRtpPacketizer::DefaultClockRate);
                 auto audio_pkt = std::make_shared<rtc::OpusRtpPacketizer>(audio_rtp_cfg);
-                audio_pkt->addToChain(std::make_shared<rtc::RtcpSrReporter>(audio_rtp_cfg));
+                auto audio_sr = std::make_shared<rtc::RtcpSrReporter>(audio_rtp_cfg);
+                audio_pkt->addToChain(audio_sr);
                 audio_track->setMediaHandler(audio_pkt);
                 audio_track->onOpen([weak_sess]() {
                     if (auto s = weak_sess.lock()) {
@@ -1504,10 +1656,12 @@ private:
                 });
                 sess->audio_track = audio_track;
                 sess->audio_rtp_config = audio_rtp_cfg;
+                sess->audio_sr_reporter = audio_sr;
             }
 
             sess->start_time = std::chrono::steady_clock::now();
             sess->last_sr_time = sess->start_time;
+            sess->last_audio_sr_time = sess->start_time;
 
             pc->setLocalDescription(rtc::Description::Type::Answer);
 
@@ -1692,6 +1846,11 @@ private:
         }
         opus_encoder_ctl(enc, OPUS_SET_BITRATE(audio_cfg_.bitrate_kbps * 1000));
         opus_encoder_ctl(enc, OPUS_SET_VBR(1));
+        opus_encoder_ctl(enc, OPUS_SET_VBR_CONSTRAINT(1));
+        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
+        opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
+        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
+        opus_encoder_ctl(enc, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
         LOGI("AudioLoop started: fifo=%s rate=%d ch=%d bitrate=%dk tone_hz=%d",
              audio_cfg_.fifo_path.c_str(), rate, ch, audio_cfg_.bitrate_kbps, audio_cfg_.tone_hz);
 
@@ -1709,6 +1868,8 @@ private:
             if (sock_fd < 0) {
                 LOGW("audio sock create(%s) failed: %s", audio_cfg_.sock_path.c_str(), strerror(errno));
             } else {
+                int rcvbuf = 262144;
+                setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
                 unlink(audio_cfg_.sock_path.c_str());
                 sockaddr_un addr{};
                 addr.sun_family = AF_UNIX;
@@ -1730,63 +1891,120 @@ private:
             }
         }
 
+        const size_t need_samples = static_cast<size_t>(frame_samples) * static_cast<size_t>(ch);
+        // 40 ms pre-buffer absorbs Android HAL write jitter (+/-8 ms) without
+        // underruns; 160 ms cap keeps A/V latency tight.
+        const size_t prebuf_samples = need_samples * 2;
+        const size_t max_buf_samples = need_samples * 8;
         std::vector<int16_t> pcm_ring;
-        pcm_ring.reserve(static_cast<size_t>(rate) * ch * 2); // up to 1s buffered
+        pcm_ring.reserve(max_buf_samples * 2);
+        StreamingResampler resampler(rate, ch);
         std::vector<uint8_t> dgram_buf(65536);
         uint64_t last_tap_seq = 0;
+        int logged_src_rate = 0;
+        int logged_src_ch = 0;
+        bool audio_playing = false;
+        uint64_t underrun_count = 0;
 
-        std::vector<int16_t> pcm(static_cast<size_t>(frame_samples) * ch, 0);
+        std::vector<int16_t> pcm(need_samples, 0);
         std::vector<uint8_t> opus_buf(4096);
         double phase = 0.0;
         const auto frame_dur = std::chrono::milliseconds(20);
+        const uint32_t rtp_step = static_cast<uint32_t>(frame_samples) * (48000u / static_cast<uint32_t>(rate));
         auto next_tick = std::chrono::steady_clock::now();
 
         while (!stop_.load()) {
+            auto loop_now = std::chrono::steady_clock::now();
+            if (next_tick < loop_now - std::chrono::milliseconds(100)) {
+                next_tick = loop_now;
+            }
             next_tick += frame_dur;
             std::fill(pcm.begin(), pcm.end(), 0);
-            bool got_audio = false;
+
+            auto sess = CurrentSession();
+            const bool audio_active =
+                sess && sess->audio_track && sess->audio_track->isOpen() && !sess->closed.load();
 
             if (sock_fd >= 0) {
-                while (!stop_.load()) {
-                    ssize_t n = recvfrom(sock_fd, dgram_buf.data(), dgram_buf.size(), MSG_DONTWAIT, nullptr, nullptr);
-                    if (n <= 0) break;
-                    if (static_cast<size_t>(n) < sizeof(audiotap::AudioPacketHeader)) continue;
-                    audiotap::AudioPacketHeader hdr{};
-                    memcpy(&hdr, dgram_buf.data(), sizeof(hdr));
-                    if (hdr.magic != audiotap::kAudioTapMagic || hdr.version != audiotap::kAudioTapVersion || hdr.format != 1) continue;
-                    const size_t avail = static_cast<size_t>(n) - sizeof(hdr);
-                    const size_t payload = std::min(static_cast<size_t>(hdr.payload_bytes), avail);
-                    if (hdr.seq != 0 && last_tap_seq != 0 && hdr.seq > last_tap_seq + 1) {
-                        LOGW("audio tap dropped %llu packets", static_cast<unsigned long long>(hdr.seq - last_tap_seq - 1));
+                if (!audio_active) {
+                    // No viewer connected: drain socket cheaply without resampling.
+                    while (!stop_.load()) {
+                        ssize_t n = recvfrom(sock_fd, dgram_buf.data(), dgram_buf.size(), MSG_DONTWAIT, nullptr, nullptr);
+                        if (n <= 0) break;
                     }
-                    last_tap_seq = hdr.seq;
-                    const int16_t* samples = reinterpret_cast<const int16_t*>(dgram_buf.data() + sizeof(hdr));
-                    const size_t sample_count = payload / sizeof(int16_t);
-                    const int src_ch = hdr.channels > 0 ? hdr.channels : ch;
-                    const int src_rate = hdr.sample_rate > 0 ? static_cast<int>(hdr.sample_rate) : rate;
-                    const size_t src_frames = sample_count / static_cast<size_t>(src_ch);
-                    if (src_rate == rate && src_ch == ch) {
-                        pcm_ring.insert(pcm_ring.end(), samples, samples + src_frames * static_cast<size_t>(ch));
-                    } else {
-                        for (size_t f = 0; f < src_frames; ++f) {
-                            for (int c = 0; c < ch; ++c) {
-                                int sc = c < src_ch ? c : 0;
-                                pcm_ring.push_back(samples[f * static_cast<size_t>(src_ch) + static_cast<size_t>(sc)]);
+                    if (!pcm_ring.empty() || audio_playing) {
+                        pcm_ring.clear();
+                        resampler.Reset();
+                        audio_playing = false;
+                        last_tap_seq = 0;
+                    }
+                } else {
+                    while (!stop_.load()) {
+                        ssize_t n = recvfrom(sock_fd, dgram_buf.data(), dgram_buf.size(), MSG_DONTWAIT, nullptr, nullptr);
+                        if (n <= 0) break;
+                        if (static_cast<size_t>(n) < sizeof(audiotap::AudioPacketHeader)) continue;
+                        audiotap::AudioPacketHeader hdr{};
+                        memcpy(&hdr, dgram_buf.data(), sizeof(hdr));
+                        if (hdr.magic != audiotap::kAudioTapMagic || hdr.version != audiotap::kAudioTapVersion || hdr.format != 1) continue;
+                        const size_t avail = static_cast<size_t>(n) - sizeof(hdr);
+                        const size_t payload = std::min(static_cast<size_t>(hdr.payload_bytes), avail);
+                        if (hdr.seq != 0 && last_tap_seq != 0 && hdr.seq > last_tap_seq + 1) {
+                            LOGW("audio tap dropped %llu packets", static_cast<unsigned long long>(hdr.seq - last_tap_seq - 1));
+                        }
+                        last_tap_seq = hdr.seq;
+                        const int16_t* samples = reinterpret_cast<const int16_t*>(dgram_buf.data() + sizeof(hdr));
+                        const size_t sample_count = payload / sizeof(int16_t);
+                        const int src_ch = hdr.channels > 0 ? hdr.channels : ch;
+                        const int src_rate = hdr.sample_rate > 0 ? static_cast<int>(hdr.sample_rate) : rate;
+                        const size_t src_frames = sample_count / static_cast<size_t>(src_ch);
+                        if (src_rate != logged_src_rate || src_ch != logged_src_ch) {
+                            logged_src_rate = src_rate;
+                            logged_src_ch = src_ch;
+                            LOGI("audio tap input: %dHz/%dch -> opus %dHz/%dch (%s)",
+                                 src_rate, src_ch, rate, ch,
+                                 src_rate == rate ? "passthrough" : "windowed-sinc resampler");
+                        }
+                        resampler.Process(src_rate, src_ch, samples, src_frames, pcm_ring);
+                        if (pcm_ring.size() > max_buf_samples) {
+                            // Keep alignment to whole frames (ch samples per frame).
+                            size_t drop = ((pcm_ring.size() - max_buf_samples) / static_cast<size_t>(ch)) * static_cast<size_t>(ch);
+                            if (drop > 0) {
+                                pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + static_cast<ptrdiff_t>(drop));
                             }
                         }
-                    }
-                    if (pcm_ring.size() > static_cast<size_t>(rate) * ch) {
-                        size_t drop = pcm_ring.size() - static_cast<size_t>(rate) * ch;
-                        pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + static_cast<ptrdiff_t>(drop));
                     }
                 }
             }
 
-            const size_t need_samples = static_cast<size_t>(frame_samples) * static_cast<size_t>(ch);
-            if (pcm_ring.size() >= need_samples) {
-                memcpy(pcm.data(), pcm_ring.data(), need_samples * sizeof(int16_t));
-                pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + static_cast<ptrdiff_t>(need_samples));
-                got_audio = true;
+            if (sock_fd >= 0 && audio_active) {
+                if (!audio_playing) {
+                    if (pcm_ring.size() >= prebuf_samples) {
+                        audio_playing = true;
+                    }
+                }
+                if (audio_playing) {
+                    if (pcm_ring.size() >= need_samples) {
+                        memcpy(pcm.data(), pcm_ring.data(), need_samples * sizeof(int16_t));
+                        pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + static_cast<ptrdiff_t>(need_samples));
+                    } else {
+                        // Stream paused or brief underrun: fade out remaining samples cleanly.
+                        const size_t rem_frames = pcm_ring.size() / static_cast<size_t>(ch);
+                        for (size_t f = 0; f < rem_frames; ++f) {
+                            float gain = 1.0f - static_cast<float>(f) / static_cast<float>(std::max<size_t>(1, rem_frames));
+                            for (int c = 0; c < ch; ++c) {
+                                size_t idx = f * static_cast<size_t>(ch) + static_cast<size_t>(c);
+                                pcm[idx] = static_cast<int16_t>(static_cast<float>(pcm_ring[idx]) * gain);
+                            }
+                        }
+                        pcm_ring.clear();
+                        audio_playing = false;
+                        ++underrun_count;
+                        if (underrun_count == 1 || (underrun_count % 50) == 0) {
+                            LOGD("audio tap stream paused/underrun (count=%llu)",
+                                 static_cast<unsigned long long>(underrun_count));
+                        }
+                    }
+                }
             } else if (fifo_fd >= 0) {
                 size_t want_bytes = pcm.size() * sizeof(int16_t);
                 uint8_t* dst = reinterpret_cast<uint8_t*>(pcm.data());
@@ -1830,19 +2048,27 @@ private:
                 }
             }
 
-            auto sess = CurrentSession();
-            if (sess && sess->audio_track && sess->audio_track->isOpen() && !sess->closed.load()) {
+            if (audio_active) {
                 int nbytes = opus_encode(enc, pcm.data(), frame_samples, opus_buf.data(),
                                          static_cast<opus_int32>(opus_buf.size()));
                 if (nbytes > 0) {
-                    auto now = std::chrono::steady_clock::now();
-                    int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now - sess->start_time).count();
-                    uint64_t ticks = static_cast<uint64_t>(us) * 48 / 1000;
-                    if (sess->audio_rtp_config) {
-                        sess->audio_rtp_config->timestamp =
-                            static_cast<uint32_t>(sess->audio_rtp_config->startTimestamp + ticks);
-                    }
                     std::lock_guard<std::mutex> lk(sess->audio_mutex);
+                    if (sess->audio_rtp_config) {
+                        if (!sess->audio_rtp_ts_init) {
+                            sess->audio_rtp_timestamp = sess->audio_rtp_config->startTimestamp;
+                            sess->audio_rtp_ts_init = true;
+                        } else {
+                            sess->audio_rtp_timestamp += rtp_step;
+                        }
+                        sess->audio_rtp_config->timestamp = sess->audio_rtp_timestamp;
+                    }
+                    if (sess->audio_sr_reporter) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - sess->last_audio_sr_time).count() >= 1000) {
+                            sess->audio_sr_reporter->setNeedsToReport();
+                            sess->last_audio_sr_time = now;
+                        }
+                    }
                     try {
                         if (sess->audio_track->send(reinterpret_cast<const rtc::byte*>(opus_buf.data()),
                                                     static_cast<size_t>(nbytes))) {
@@ -1856,6 +2082,7 @@ private:
 
             std::this_thread::sleep_until(next_tick);
         }
+        if (sock_fd >= 0) close(sock_fd);
         if (fifo_fd >= 0) close(fifo_fd);
         opus_encoder_destroy(enc);
 #endif
