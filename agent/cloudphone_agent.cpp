@@ -1138,7 +1138,10 @@ private:
     }
 
     struct OfferVideo {
-
+        std::string mid;
+        int pt = -1;
+        std::string profile_level_id = "42e01f";
+    };
     static std::string ToLowerStr(std::string s) {
         for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
         return s;
