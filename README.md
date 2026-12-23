@@ -1,6 +1,6 @@
 # cloudphone-ultra
 
-2 核无 GPU ARM64 VPS 上的 Redroid 12 云手机：自研 HWC2 模块（NEON 2D 合成 + 脏矩形 I420 转码 → 共享内存 + Unix Socket 唤醒）+ 单进程 C++ Agent（HTTP `/offer` 信令 + libx264 + libdatachannel WebRTC/DataChannel + `/dev/uinput` 触控 & `adb` 注入回退）+ Coturn + 纯原生 WebRTC 前端。
+2 核无 GPU ARM64 VPS 上的 Redroid 12 云手机：自研 HWC2 模块（NEON 2D 合成 + 脏矩形 I420 转码 → 共享内存 + Unix Socket 唤醒）+ 单进程 C++ Agent（HTTP `/offer` 信令 + libx264 + libopus + libdatachannel WebRTC/DataChannel + `/dev/uinput` 触控 & `adb` 注入回退）+ Coturn + 纯原生 WebRTC 前端。
 
 ---
 
@@ -16,10 +16,15 @@ cloudphone-ultra/
 ├── agent/
 │   ├── CMakeLists.txt
 │   └── cloudphone_agent.cpp        # 单二进制 Agent（HTTP /offer、PeerConnection、x264、uinput、adb 注入回退）
+├── audio_patch/
+│   ├── audio_tap_protocol.h        # ATAP PCM 数据报协议头与默认 socket 路径
+│   ├── audio_primary_redroid.cpp   # Android 12 ARM64 音频 HAL tap 实现
+│   └── audio_shim_wrap.cpp         # 委托原厂 audio.primary.stock.so 的包装层（发送 ATAP PCM）
 ├── scripts/
 │   ├── build_deps.sh               # 安装依赖并编译安装 libdatachannel v0.21.2
 │   ├── build_agent.sh              # 编译 Agent → deploy/artifacts/cloudphone_agent
 │   ├── build_hwc.sh                # 用 Android NDK 编译 HWC → deploy/artifacts/hwcomposer.redroid.so
+│   ├── build_audio_hal.sh          # 用 Android NDK 交叉编译音频 HAL / 包装层产物
 │   └── deploy_all.sh               # 一键部署（依赖检测/Agent 编译/拉取 Release HWC/宿主机优化/无 KVM 启动）
 └── deploy/
     ├── Dockerfile                  # redroid/redroid:12.0.0-latest + 自定义 HWC + Agent + 前端
@@ -38,7 +43,7 @@ cloudphone-ultra/
 
 - **无 KVM 部署**：`deploy/docker-compose.yml` 使用 `privileged: true` + `androidboot.redroid_gpu_mode=guest`，不挂载 `/dev/kvm`。
 - **HWC2 快速路径**：顶层不透明全屏层走 NEON 转 I420；多图层走内部 RGBA 缓冲软件合成；仅转换脏矩形包围盒；不可快速合成的帧回退 `CLIENT`；`seq` 递增后通过 Unix datagram 唤醒 Agent。
-- **触控与按键注入**：浏览器 pointer 事件 → 6 字节小端二进制 DataChannel（`u8 type(0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y`）→ Agent 写入 `/dev/uinput`，同时支持 `CLOUDPHONE_ADB_TOUCH=2`（默认开启）通过 `adb shell input` 注入以规避部分容器 `EventHub` 权限问题。
+- **触控与按键注入**：浏览器 pointer 事件 → 6 字节小端二进制 DataChannel（`u8 type(0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y`）→ Agent 写入 `/dev/uinput`，支持 `CLOUDPHONE_ADB_TOUCH`（`0` 关闭、`1` 仅在 `uinput` 不可用时回退、`2` 始终双发；生产建议设 `1` 避免重复点击）。
 - **宿主机 systemd Agent**：默认运行在宿主机，通过 `./data/redroid1:/data` 与容器共享 `hwc_fb.shm` 和 `hwc_notify.sock`。
 
 ---
@@ -109,6 +114,14 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 ```
 
 浏览器打开 `http://<VPS_IP>:8080/`，确认显示 `已连接（视频 + 触控）`，测试画面点击/滑动及「返回 / 主页 / 多任务」按钮。
+
+---
+
+## 2.1 音频下行（Audio HAL Tap + Opus WebRTC）
+
+- **包装层捕获**：`audio.primary.default.so` 委托原厂 `audio.primary.stock.so`（32/64 位），在 `wrapped_write` 中将 PCM 数据封装为 `ATAP` 数据报发送到 `/data/local/tmp/audio_pcm.sock`（宿主机映射为 `./data/redroid1/local/tmp/audio_pcm.sock`）。
+- **Opus 编码与健康检查**：`cloudphone_agent` 接收 `ATAP` PCM 并通过 `libopus` 编码发送到 WebRTC 音轨；`GET /healthz` 返回 `track_open` 与 `audio_frames_sent`。
+- **前端音量控制**：`deploy/index.html` 提供 **音量- / 音量+**（按键 `114` / `115`）、**静音/取消静音** 与 **本地音量** 滑块（`0–100%`）。
 
 ---
 

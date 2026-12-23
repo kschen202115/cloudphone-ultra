@@ -39,6 +39,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -60,6 +64,10 @@
 
 #include <x264.h>
 #include <rtc/rtc.hpp>
+#ifdef HAVE_OPUS
+#include <opus/opus.h>
+#endif
+#include "audio_tap_protocol.h"
 
 // Small portability shims so the agent can also be compiled on macOS for local
 // signaling tests.  The production target is Linux (Debian ARM64).
@@ -836,11 +844,16 @@ struct Session {
     std::shared_ptr<rtc::Track> track;
     std::shared_ptr<rtc::RtpPacketizationConfig> rtp_config;
     std::shared_ptr<rtc::RtcpSrReporter> sr_reporter;
+    std::shared_ptr<rtc::Track> audio_track;
+    std::shared_ptr<rtc::RtpPacketizationConfig> audio_rtp_config;
     std::atomic<bool> track_open{false};
+    std::atomic<bool> audio_track_open{false};
     std::atomic<bool> closed{false};
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_sr_time = std::chrono::steady_clock::now();
     std::atomic<uint64_t> frames_sent{0};
+    std::atomic<uint64_t> audio_frames_sent{0};
+    std::mutex audio_mutex;
     std::mutex dc_mutex;
     std::shared_ptr<rtc::DataChannel> dc;
 };
@@ -903,8 +916,16 @@ public:
 
         LOGI("agent running: shm=%s sock=%s", cfg_.shm_path.c_str(), cfg_.sock_path.c_str());
 
+        audio_cfg_ = LoadAudioConfig();
+        std::thread audio_thread;
+        if (audio_cfg_.enabled) {
+            audio_thread = std::thread([this]() { AudioLoop(); });
+        }
+
         // 8. Event loop (blocks in poll(): zero CPU while the screen is idle).
         MainLoop();
+        stop_.store(true);
+        if (audio_thread.joinable()) audio_thread.join();
         Shutdown();
         return 0;
     }
@@ -1059,11 +1080,13 @@ private:
         bool auth_required = !DisabledValue(cfg_.turn_pass);
         snprintf(buf, sizeof(buf),
                  "{\"status\":\"ok\",\"seq\":%llu,\"width\":%d,\"height\":%d,\"fps\":%d,"
-                 "\"frames_encoded\":%llu,\"frames_sent\":%llu,\"track_open\":%s,"
-                 "\"uinput\":%s,\"auth_required\":%s}",
+                 "\"frames_encoded\":%llu,\"frames_sent\":%llu,\"audio_frames_sent\":%llu,"
+                 "\"track_open\":%s,\"uinput\":%s,\"auth_required\":%s}",
                  static_cast<unsigned long long>(seq), shm_w_, shm_h_, cfg_.fps,
                  static_cast<unsigned long long>(frames_encoded_.load()),
-                 static_cast<unsigned long long>(frames_sent_.load()), track_open ? "true" : "false",
+                 static_cast<unsigned long long>(frames_sent_.load()),
+                 static_cast<unsigned long long>(audio_frames_sent_.load()),
+                 track_open ? "true" : "false",
                  touch_.valid() ? "true" : "false", auth_required ? "true" : "false");
         return std::string(buf);
     }
@@ -1098,12 +1121,75 @@ private:
         return config;
     }
 
+    // Optional downlink audio config (PCM stream via Unix FIFO or datagram socket, Opus RTP).
+    struct AudioConfig {
+        std::string fifo_path;
+        std::string sock_path;
+        int sample_rate = 48000;
+        int channels = 2;
+        int bitrate_kbps = 64;
+        int tone_hz = 0;
+        bool enabled = false;
+    };
+
+    static AudioConfig LoadAudioConfig() {
+        AudioConfig ac;
+        const char* fifo = getenv("CLOUDPHONE_AUDIO_FIFO");
+        if (fifo && *fifo) ac.fifo_path = fifo;
+        const char* sock = getenv("CLOUDPHONE_AUDIO_SOCK");
+        if (sock && *sock) ac.sock_path = sock;
+        if (const char* v = getenv("CLOUDPHONE_AUDIO_RATE")) {
+            int r = atoi(v);
+            if (r == 8000 || r == 12000 || r == 16000 || r == 24000 || r == 48000) ac.sample_rate = r;
+        }
+        if (const char* v = getenv("CLOUDPHONE_AUDIO_CHANNELS")) {
+            int c = atoi(v);
+            if (c == 1 || c == 2) ac.channels = c;
+        }
+        if (const char* v = getenv("CLOUDPHONE_AUDIO_BITRATE")) {
+            int b = atoi(v);
+            if (b >= 16 && b <= 256) ac.bitrate_kbps = b;
+        }
+        if (const char* v = getenv("CLOUDPHONE_AUDIO_TONE_HZ")) {
+            int hz = atoi(v);
+            if (hz > 0 && hz < 20000) ac.tone_hz = hz;
+        }
+        ac.enabled = !ac.fifo_path.empty() || !ac.sock_path.empty() || ac.tone_hz > 0;
+        return ac;
+    }
+
+    struct OfferAudio {
+        std::string mid;
+        int pt = -1;
+        int clock_rate = 48000;
+    };
+
+    static bool ParseOfferAudio(const rtc::Description& desc, OfferAudio* out) {
+        for (unsigned i = 0; i < desc.mediaCount(); ++i) {
+            auto m = desc.media(i);
+            auto* media_ptr = std::get_if<const rtc::Description::Media*>(&m);
+            if (!media_ptr || !*media_ptr) continue;
+            const rtc::Description::Media* media = *media_ptr;
+            if (media->type() != "audio") continue;
+            out->mid = media->mid();
+            for (int pt : media->payloadTypes()) {
+                auto* map = media->rtpMap(pt);
+                if (!map) continue;
+                if (ToLowerStr(map->format) == "opus") {
+                    out->pt = pt;
+                    out->clock_rate = map->clockRate > 0 ? map->clockRate : 48000;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     struct OfferVideo {
         std::string mid;
         int pt = -1;
         std::string profile_level_id = "42e01f";
     };
-
     static std::string ToLowerStr(std::string s) {
         for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
         return s;
@@ -1324,6 +1410,36 @@ private:
             sess->track = track;
             sess->rtp_config = rtp_config;
             sess->sr_reporter = sr_reporter;
+
+            OfferAudio oa;
+            if (ParseOfferAudio(offer, &oa)) {
+                const uint32_t audio_ssrc = ssrc ^ 0x01000000u;
+                rtc::Description::Audio audio(oa.mid, rtc::Description::Direction::SendOnly);
+                audio.addOpusCodec(oa.pt);
+                audio.addSSRC(audio_ssrc, cname, msid, "audio0");
+                auto audio_track = pc->addTrack(audio);
+                auto audio_rtp_cfg = std::make_shared<rtc::RtpPacketizationConfig>(
+                    audio_ssrc, cname, static_cast<uint8_t>(oa.pt),
+                    rtc::OpusRtpPacketizer::DefaultClockRate);
+                auto audio_pkt = std::make_shared<rtc::OpusRtpPacketizer>(audio_rtp_cfg);
+                audio_pkt->addToChain(std::make_shared<rtc::RtcpSrReporter>(audio_rtp_cfg));
+                audio_track->setMediaHandler(audio_pkt);
+                audio_track->onOpen([weak_sess]() {
+                    if (auto s = weak_sess.lock()) {
+                        s->audio_track_open.store(true);
+                        LOGI("[%s] audio track open (Opus/SRTP ready)", s->id.c_str());
+                    }
+                });
+                audio_track->onClosed([weak_sess]() {
+                    if (auto s = weak_sess.lock()) {
+                        s->audio_track_open.store(false);
+                        LOGI("[%s] audio track closed", s->id.c_str());
+                    }
+                });
+                sess->audio_track = audio_track;
+                sess->audio_rtp_config = audio_rtp_cfg;
+            }
+
             sess->start_time = std::chrono::steady_clock::now();
             sess->last_sr_time = sess->start_time;
 
@@ -1493,6 +1609,191 @@ private:
         }
     }
 
+    void AudioLoop() {
+#ifndef HAVE_OPUS
+        LOGW("audio enabled in config, but agent was built without HAVE_OPUS");
+        return;
+#else
+        const int rate = audio_cfg_.sample_rate;
+        const int ch = audio_cfg_.channels;
+        const int frame_samples = rate / 50;  // 20ms
+        int err = OPUS_OK;
+        OpusEncoder* enc = opus_encoder_create(rate, ch, OPUS_APPLICATION_AUDIO, &err);
+        if (!enc || err != OPUS_OK) {
+            LOGE("opus_encoder_create failed: %d", err);
+            return;
+        }
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(audio_cfg_.bitrate_kbps * 1000));
+        opus_encoder_ctl(enc, OPUS_SET_VBR(1));
+        LOGI("AudioLoop started: fifo=%s rate=%d ch=%d bitrate=%dk tone_hz=%d",
+             audio_cfg_.fifo_path.c_str(), rate, ch, audio_cfg_.bitrate_kbps, audio_cfg_.tone_hz);
+
+        int fifo_fd = -1;
+        if (!audio_cfg_.fifo_path.empty()) {
+            fifo_fd = open(audio_cfg_.fifo_path.c_str(), O_RDONLY | O_NONBLOCK);
+            if (fifo_fd < 0) {
+                LOGW("audio fifo open(%s) deferred: %s", audio_cfg_.fifo_path.c_str(), strerror(errno));
+            }
+        }
+
+        int sock_fd = -1;
+        if (!audio_cfg_.sock_path.empty()) {
+            sock_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (sock_fd < 0) {
+                LOGW("audio sock create(%s) failed: %s", audio_cfg_.sock_path.c_str(), strerror(errno));
+            } else {
+                unlink(audio_cfg_.sock_path.c_str());
+                sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                if (audio_cfg_.sock_path.size() < sizeof(addr.sun_path)) {
+                    strncpy(addr.sun_path, audio_cfg_.sock_path.c_str(), sizeof(addr.sun_path) - 1);
+                    if (bind(sock_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+                        LOGW("audio sock bind(%s) failed: %s", audio_cfg_.sock_path.c_str(), strerror(errno));
+                        close(sock_fd);
+                        sock_fd = -1;
+                    } else {
+                        chmod(audio_cfg_.sock_path.c_str(), 0666);
+                        LOGI("audio tap socket bound: %s", audio_cfg_.sock_path.c_str());
+                    }
+                } else {
+                    LOGW("audio sock path too long: %s", audio_cfg_.sock_path.c_str());
+                    close(sock_fd);
+                    sock_fd = -1;
+                }
+            }
+        }
+
+        std::vector<int16_t> pcm_ring;
+        pcm_ring.reserve(static_cast<size_t>(rate) * ch * 2); // up to 1s buffered
+        std::vector<uint8_t> dgram_buf(65536);
+        uint64_t last_tap_seq = 0;
+
+        std::vector<int16_t> pcm(static_cast<size_t>(frame_samples) * ch, 0);
+        std::vector<uint8_t> opus_buf(4096);
+        double phase = 0.0;
+        const auto frame_dur = std::chrono::milliseconds(20);
+        auto next_tick = std::chrono::steady_clock::now();
+
+        while (!stop_.load()) {
+            next_tick += frame_dur;
+            std::fill(pcm.begin(), pcm.end(), 0);
+            bool got_audio = false;
+
+            if (sock_fd >= 0) {
+                while (!stop_.load()) {
+                    ssize_t n = recvfrom(sock_fd, dgram_buf.data(), dgram_buf.size(), MSG_DONTWAIT, nullptr, nullptr);
+                    if (n <= 0) break;
+                    if (static_cast<size_t>(n) < sizeof(audiotap::AudioPacketHeader)) continue;
+                    audiotap::AudioPacketHeader hdr{};
+                    memcpy(&hdr, dgram_buf.data(), sizeof(hdr));
+                    if (hdr.magic != audiotap::kAudioTapMagic || hdr.version != audiotap::kAudioTapVersion || hdr.format != 1) continue;
+                    const size_t avail = static_cast<size_t>(n) - sizeof(hdr);
+                    const size_t payload = std::min(static_cast<size_t>(hdr.payload_bytes), avail);
+                    if (hdr.seq != 0 && last_tap_seq != 0 && hdr.seq > last_tap_seq + 1) {
+                        LOGW("audio tap dropped %llu packets", static_cast<unsigned long long>(hdr.seq - last_tap_seq - 1));
+                    }
+                    last_tap_seq = hdr.seq;
+                    const int16_t* samples = reinterpret_cast<const int16_t*>(dgram_buf.data() + sizeof(hdr));
+                    const size_t sample_count = payload / sizeof(int16_t);
+                    const int src_ch = hdr.channels > 0 ? hdr.channels : ch;
+                    const int src_rate = hdr.sample_rate > 0 ? static_cast<int>(hdr.sample_rate) : rate;
+                    const size_t src_frames = sample_count / static_cast<size_t>(src_ch);
+                    if (src_rate == rate && src_ch == ch) {
+                        pcm_ring.insert(pcm_ring.end(), samples, samples + src_frames * static_cast<size_t>(ch));
+                    } else {
+                        for (size_t f = 0; f < src_frames; ++f) {
+                            for (int c = 0; c < ch; ++c) {
+                                int sc = c < src_ch ? c : 0;
+                                pcm_ring.push_back(samples[f * static_cast<size_t>(src_ch) + static_cast<size_t>(sc)]);
+                            }
+                        }
+                    }
+                    if (pcm_ring.size() > static_cast<size_t>(rate) * ch) {
+                        size_t drop = pcm_ring.size() - static_cast<size_t>(rate) * ch;
+                        pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + static_cast<ptrdiff_t>(drop));
+                    }
+                }
+            }
+
+            const size_t need_samples = static_cast<size_t>(frame_samples) * static_cast<size_t>(ch);
+            if (pcm_ring.size() >= need_samples) {
+                memcpy(pcm.data(), pcm_ring.data(), need_samples * sizeof(int16_t));
+                pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + static_cast<ptrdiff_t>(need_samples));
+                got_audio = true;
+            } else if (fifo_fd >= 0) {
+                size_t want_bytes = pcm.size() * sizeof(int16_t);
+                uint8_t* dst = reinterpret_cast<uint8_t*>(pcm.data());
+                size_t got = 0;
+                while (got < want_bytes && !stop_.load()) {
+                    ssize_t n = read(fifo_fd, dst + got, want_bytes - got);
+                    if (n > 0) {
+                        got += static_cast<size_t>(n);
+                    } else if (n == 0) {
+                        close(fifo_fd);
+                        fifo_fd = open(audio_cfg_.fifo_path.c_str(), O_RDONLY | O_NONBLOCK);
+                        break;
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        close(fifo_fd);
+                        fifo_fd = -1;
+                        break;
+                    }
+                }
+                if (got == 0 && audio_cfg_.tone_hz > 0) {
+                    const double step = 2.0 * M_PI * audio_cfg_.tone_hz / rate;
+                    for (int i = 0; i < frame_samples; ++i) {
+                        int16_t s = static_cast<int16_t>(sin(phase) * 4000.0);
+                        phase += step;
+                        if (phase >= 2.0 * M_PI) phase -= 2.0 * M_PI;
+                        for (int c = 0; c < ch; ++c) pcm[static_cast<size_t>(i) * ch + c] = s;
+                    }
+                }
+            } else {
+                if (!audio_cfg_.fifo_path.empty()) {
+                    fifo_fd = open(audio_cfg_.fifo_path.c_str(), O_RDONLY | O_NONBLOCK);
+                }
+                if (audio_cfg_.tone_hz > 0) {
+                    const double step = 2.0 * M_PI * audio_cfg_.tone_hz / rate;
+                    for (int i = 0; i < frame_samples; ++i) {
+                        int16_t s = static_cast<int16_t>(sin(phase) * 4000.0);
+                        phase += step;
+                        if (phase >= 2.0 * M_PI) phase -= 2.0 * M_PI;
+                        for (int c = 0; c < ch; ++c) pcm[static_cast<size_t>(i) * ch + c] = s;
+                    }
+                }
+            }
+
+            auto sess = CurrentSession();
+            if (sess && sess->audio_track && sess->audio_track->isOpen() && !sess->closed.load()) {
+                int nbytes = opus_encode(enc, pcm.data(), frame_samples, opus_buf.data(),
+                                         static_cast<opus_int32>(opus_buf.size()));
+                if (nbytes > 0) {
+                    auto now = std::chrono::steady_clock::now();
+                    int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now - sess->start_time).count();
+                    uint64_t ticks = static_cast<uint64_t>(us) * 48 / 1000;
+                    if (sess->audio_rtp_config) {
+                        sess->audio_rtp_config->timestamp =
+                            static_cast<uint32_t>(sess->audio_rtp_config->startTimestamp + ticks);
+                    }
+                    std::lock_guard<std::mutex> lk(sess->audio_mutex);
+                    try {
+                        if (sess->audio_track->send(reinterpret_cast<const rtc::byte*>(opus_buf.data()),
+                                                    static_cast<size_t>(nbytes))) {
+                            sess->audio_frames_sent.fetch_add(1);
+                            audio_frames_sent_.fetch_add(1);
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
+
+            std::this_thread::sleep_until(next_tick);
+        }
+        if (fifo_fd >= 0) close(fifo_fd);
+        opus_encoder_destroy(enc);
+#endif
+    }
+
     void Shutdown() {
         stop_.store(true);
         if (g_agent_instance == this) g_agent_instance = nullptr;
@@ -1533,6 +1834,7 @@ private:
     }
 
     Config cfg_;
+    AudioConfig audio_cfg_;
     UinputTouch touch_;
     AdbInjector adb_touch_;
     FastX264Encoder encoder_;
@@ -1555,6 +1857,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> frames_encoded_{0};
     std::atomic<uint64_t> frames_sent_{0};
+    std::atomic<uint64_t> audio_frames_sent_{0};
 
     static Agent* g_agent_instance;
 };
