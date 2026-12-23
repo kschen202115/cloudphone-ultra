@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+GH_REPO="${GH_REPO:-kschen202115/cloudphone-ultra}"
+RELEASE_TAG="${RELEASE_TAG:-latest}"
+HWC_ARTIFACT="${ROOT}/deploy/artifacts/hwcomposer.redroid.so"
+
+echo "== [1/6] 依赖检测与 libdatachannel 构建 =="
+bash "${ROOT}/scripts/build_deps.sh"
+command -v docker >/dev/null 2>&1 || { echo "missing docker" >&2; exit 1; }
+docker compose version >/dev/null 2>&1 || { echo "missing docker compose" >&2; exit 1; }
+
+echo "== [2/6] 编译 cloudphone_agent =="
+bash "${ROOT}/scripts/build_agent.sh"
+
+echo "== [3/6] 检查/下载 hwcomposer.redroid.so =="
+mkdir -p "$(dirname "${HWC_ARTIFACT}")"
+if [ ! -s "${HWC_ARTIFACT}" ]; then
+  if [ "${RELEASE_TAG}" = "latest" ]; then
+    API_URL="https://api.github.com/repos/${GH_REPO}/releases/latest"
+  else
+    API_URL="https://api.github.com/repos/${GH_REPO}/releases/tags/${RELEASE_TAG}"
+  fi
+  TAG="$(curl -fsSL "${API_URL}" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')"
+  [ -n "${TAG}" ] || { echo "failed to resolve release tag from ${API_URL}" >&2; exit 1; }
+  curl -fsSL -o "${HWC_ARTIFACT}" "https://github.com/${GH_REPO}/releases/download/${TAG}/hwcomposer.redroid.so"
+  chmod 644 "${HWC_ARTIFACT}"
+fi
+
+echo "== [4/6] 宿主机初始化与 systemd 安装 =="
+bash "${ROOT}/deploy/optimize_host.sh"
+
+echo "== [5/6] 构建并启动 redroid1 + coturn（无 KVM） =="
+(cd "${ROOT}/deploy" && docker compose up -d --build)
+
+echo "== [6/6] 等待 Android 启动、二次优化与关闭触摸调试 =="
+boot=""
+for _ in $(seq 1 40); do
+  boot="$(docker exec redroid1 getprop sys.boot_completed 2>/dev/null || true)"
+  [ "${boot}" = "1" ] && break
+  sleep 3
+done
+echo "sys.boot_completed=${boot:-0}"
+bash "${ROOT}/deploy/optimize_host.sh"
+
+if command -v adb >/dev/null 2>&1; then
+  adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+  adb -s 127.0.0.1:5555 wait-for-device >/dev/null 2>&1 || true
+  adb -s 127.0.0.1:5555 shell "settings put system pointer_location 0 && settings put system show_touches 0" >/dev/null 2>&1 || true
+fi
+
+docker ps --format "table {{.Names}}\t{{.Status}}"
+systemctl status cloudphone-agent.service --no-pager --lines=10 || true
+curl -s http://127.0.0.1:8080/healthz || true
+echo
