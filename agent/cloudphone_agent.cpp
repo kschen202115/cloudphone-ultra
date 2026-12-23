@@ -37,6 +37,9 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#endif
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/socket.h>
@@ -309,6 +312,15 @@ public:
 
     bool valid() const { return fd_ >= 0; }
 
+    // Called periodically by housekeeping: if Redroid restarts and clears
+    // /dev/input, recreate our event node atomically with 0666 + gid 1004 so
+    // Android's EventHub picks it up via IN_CREATE without a permission race.
+    void EnsureNodeAlive() {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (fd_ < 0) return;
+        EnsureDeviceNodeLocked(false);
+    }
+
     void Inject(const TouchPacket& p) {
         std::lock_guard<std::mutex> lk(mutex_);
         if (fd_ < 0) return;
@@ -370,11 +382,13 @@ private:
     }
 
     // Android's InputReader (system uid) must be able to open the event node.
-    // udev inside the Redroid container does not know about host-created
-    // devices, so make the node world-readable as soon as it appears.
-    void FixupDeviceNodePermissions() {
-        for (int attempt = 0; attempt < 30; ++attempt) {
-            bool found = false;
+    // Kernel/udev initially creates /dev/input/eventN as 0660 root:input, and
+    // EventHub's inotify IN_CREATE races ahead of chmod() and permanently fails
+    // with EACCES.  Atomically recreating the node via unlink+mknod(0666) with
+    // umask(0) emits a fresh IN_CREATE that is immediately readable by Android.
+    bool EnsureDeviceNodeLocked(bool force_recreate) {
+#ifdef __linux__
+        if (dev_path_.empty() || dev_rdev_ == 0) {
             for (int i = 0; i < 64; ++i) {
                 char name_path[128];
                 snprintf(name_path, sizeof(name_path), "/sys/class/input/event%d/device/name", i);
@@ -386,15 +400,60 @@ private:
                 if (n <= 0) continue;
                 while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = 0;
                 if (strcmp(buf, kDeviceName) == 0) {
-                    char dev_path[64];
-                    snprintf(dev_path, sizeof(dev_path), "/dev/input/event%d", i);
-                    if (chmod(dev_path, 0666) == 0) {
-                        LOGI("chmod 0666 %s", dev_path);
-                        found = true;
+                    char dev_num_path[128];
+                    snprintf(dev_num_path, sizeof(dev_num_path), "/sys/class/input/event%d/dev", i);
+                    int dfd = open(dev_num_path, O_RDONLY | O_CLOEXEC);
+                    if (dfd < 0) continue;
+                    char dbuf[64] = {0};
+                    ssize_t dn = read(dfd, dbuf, sizeof(dbuf) - 1);
+                    close(dfd);
+                    unsigned int maj = 0, min = 0;
+                    if (dn > 0 && sscanf(dbuf, "%u:%u", &maj, &min) == 2) {
+                        char pbuf[64];
+                        snprintf(pbuf, sizeof(pbuf), "/dev/input/event%d", i);
+                        dev_path_ = pbuf;
+                        dev_rdev_ = makedev(maj, min);
+                        break;
                     }
                 }
             }
-            if (found) return;
+        }
+        if (dev_path_.empty() || dev_rdev_ == 0) return false;
+
+        struct stat st {};
+        bool need = force_recreate;
+        if (!need) {
+            if (stat(dev_path_.c_str(), &st) != 0 || !S_ISCHR(st.st_mode) ||
+                st.st_rdev != dev_rdev_ || (st.st_mode & 0777) != 0666 || st.st_gid != 1004) {
+                need = true;
+            }
+        }
+        if (!need) return true;
+
+        // Ensure /dev/input exists in case the container recreated it.
+        mkdir("/dev/input", 0755);
+        mode_t old_umask = umask(0);
+        unlink(dev_path_.c_str());
+        int rc = mknod(dev_path_.c_str(), S_IFCHR | 0666, dev_rdev_);
+        umask(old_umask);
+        if (rc == 0) {
+            if (chown(dev_path_.c_str(), 0, 1004) != 0) {
+                LOGD("chown %s gid=1004 failed: %s", dev_path_.c_str(), strerror(errno));
+            }
+            LOGI("recreated %s (mode 0666, gid 1004) for EventHub", dev_path_.c_str());
+            return true;
+        }
+        LOGW("mknod %s failed: %s", dev_path_.c_str(), strerror(errno));
+        return false;
+#else
+        (void)force_recreate;
+        return true;
+#endif
+    }
+
+    void FixupDeviceNodePermissions() {
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            if (EnsureDeviceNodeLocked(true)) return;
             usleep(100 * 1000);
         }
         LOGW("could not find /dev/input/event* for %s (check /dev/input bind mount)", kDeviceName);
@@ -406,6 +465,8 @@ private:
             close(fd_);
             fd_ = -1;
         }
+        dev_path_.clear();
+        dev_rdev_ = 0;
     }
 
 private:
@@ -415,6 +476,8 @@ private:
     bool slot_active_[kMaxSlots] = {false};
     int active_count_ = 0;
     int tracking_id_ = 0;
+    std::string dev_path_;
+    dev_t dev_rdev_ = 0;
 };
 
 // Fallback injector when Android EventHub cannot open /dev/input/event*.
@@ -1558,6 +1621,7 @@ private:
             if (now - last_housekeeping > std::chrono::seconds(1)) {
                 last_housekeeping = now;
                 CheckShmStillValid();
+                touch_.EnsureNodeAlive();
             }
             if (!hdr_) continue;
 
