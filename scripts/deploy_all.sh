@@ -28,8 +28,30 @@ if [ ! -s "${HWC_ARTIFACT}" ]; then
   chmod 644 "${HWC_ARTIFACT}"
 fi
 
+for asset in audio.primary.wrap64.so audio.primary.wrap32.so audio.primary.stock.so.64 audio.primary.stock.so.32; do
+  dst="${ROOT}/deploy/artifacts/${asset}"
+  if [ ! -s "${dst}" ]; then
+    if [ -z "${TAG:-}" ]; then
+      if [ "${RELEASE_TAG}" = "latest" ]; then
+        API_URL="https://api.github.com/repos/${GH_REPO}/releases/latest"
+      else
+        API_URL="https://api.github.com/repos/${GH_REPO}/releases/tags/${RELEASE_TAG}"
+      fi
+      TAG="$(curl -fsSL "${API_URL}" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*//')"
+    fi
+    curl -fsSL -o "${dst}" "https://github.com/${GH_REPO}/releases/download/${TAG}/${asset}" || true
+    [ -s "${dst}" ] && chmod 644 "${dst}"
+  fi
+done
+if [ ! -s "${ROOT}/deploy/artifacts/audio.primary.wrap64.so" ] && [ -x "${ROOT}/scripts/build_audio_hal.sh" ]; then
+  bash "${ROOT}/scripts/build_audio_hal.sh" || true
+fi
+
 echo "== [4/6] 宿主机初始化与 systemd 安装 =="
 bash "${ROOT}/deploy/optimize_host.sh"
+if [ -f /etc/cloudphone/agent.env ]; then
+  grep -q "^CLOUDPHONE_ADB_TOUCH=" /etc/cloudphone/agent.env && sed -i "s/^CLOUDPHONE_ADB_TOUCH=.*/CLOUDPHONE_ADB_TOUCH=1/" /etc/cloudphone/agent.env || echo "CLOUDPHONE_ADB_TOUCH=1" >> /etc/cloudphone/agent.env
+fi
 
 echo "== [5/6] 构建并启动 redroid1 + coturn（无 KVM） =="
 (cd "${ROOT}/deploy" && docker compose up -d --build)
