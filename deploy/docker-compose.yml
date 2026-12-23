@@ -7,8 +7,6 @@ services:
     container_name: redroid1
     privileged: true
     restart: unless-stopped
-    cpus: "1.5"
-    mem_limit: 3g
     volumes:
       - ./data/redroid1:/data
       - /dev/input:/dev/input
