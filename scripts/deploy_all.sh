@@ -60,9 +60,9 @@ set_adb_touch_mode() {
   local env_file="/etc/cloudphone/agent.env"
   [ -f "${env_file}" ] || return 0
   if grep -q "^CLOUDPHONE_ADB_TOUCH=" "${env_file}"; then
-    sed -i "s/^CLOUDPHONE_ADB_TOUCH=.*/CLOUDPHONE_ADB_TOUCH=2/" "${env_file}"
+    sed -i "s/^CLOUDPHONE_ADB_TOUCH=.*/CLOUDPHONE_ADB_TOUCH=0/" "${env_file}"
   else
-    echo "CLOUDPHONE_ADB_TOUCH=2" >> "${env_file}"
+    echo "CLOUDPHONE_ADB_TOUCH=0" >> "${env_file}"
   fi
 }
 
