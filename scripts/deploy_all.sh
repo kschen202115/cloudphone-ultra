@@ -74,7 +74,9 @@ echo "== [5/6] 构建并启动 redroid1 + coturn（无 KVM） =="
 COMPOSE_ARGS=(-f "${ROOT}/deploy/docker-compose.yml")
 LIMITS_FILE=""
 cleanup_limits_file() {
-  [ -n "${LIMITS_FILE}" ] && rm -f "${LIMITS_FILE}"
+  if [ -n "${LIMITS_FILE}" ]; then
+    rm -f "${LIMITS_FILE}"
+  fi
 }
 trap cleanup_limits_file EXIT
 if [ -n "${REDROID_CPUS:-}" ] || [ -n "${REDROID_MEM_LIMIT:-}" ] || [ -n "${COTURN_CPUS:-}" ] || [ -n "${COTURN_MEM_LIMIT:-}" ]; then
