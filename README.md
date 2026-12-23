@@ -120,11 +120,19 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 | 3478 | TCP + UDP | Coturn TURN/STUN |
 | 49152-49200 | UDP | Coturn relay 端口段 |
 
-修改 TURN 密码需同步三处：`deploy/turnserver.conf`、`deploy/index.html`、`/etc/cloudphone/agent.env`（可通过重跑 `bash deploy/optimize_host.sh` 同步），然后重启 `cloudphone-agent.service` 与 `coturn`。
+修改 TURN 密码需同步配置并重启服务：
+
+1. **默认凭据**（仅联调使用，建议尽快更换）：用户名 `webrtcuser`，密码 `CpUltra_Turn_7f3K9xQ2`。
+2. **修改方式**：
+   - 编辑 `deploy/turnserver.conf` 中的 `user=webrtcuser:<新密码>`；
+   - 编辑 `deploy/index.html` 中的 `CONFIG.TURN_PASS`（作为本地回退/默认提示）；
+   - 重新执行 `bash deploy/optimize_host.sh`（会将 `CLOUDPHONE_TURN_PASS` 写入 `/etc/cloudphone/agent.env` 并更新 `/opt/cloudphone/index.html`）；
+   - 重启 `cloudphone-agent.service` 与 `coturn`（`systemctl restart cloudphone-agent.service && (cd deploy && docker compose restart coturn)`）。
+3. **网页鉴权说明**：打开网页后需在密码框输入 TURN 密码并通过 `POST /offer` 的 `X-Turn-Password` 校验（服务端读取 `CLOUDPHONE_TURN_PASS`）。
 
 ---
 
 ## 5. 性能与安全提示
 
 - 日常检查：`ps -o pid,pcpu,rss,etime,cmd -C cloudphone_agent`、`docker stats --no-stream redroid1 coturn`。
-- 当前 `POST /offer` 与页面无鉴权，公网暴露 `8080` 时建议通过防火墙白名单或前置反向代理鉴权。
+- `POST /offer` 已支持基于 `CLOUDPHONE_TURN_PASS`（`X-Turn-Password` 请求头）的密码校验（未匹配返回 `401`），但公网暴露 `8080` 仍建议结合防火墙白名单或前置反向代理/HTTPS。
