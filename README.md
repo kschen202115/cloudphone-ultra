@@ -1,6 +1,6 @@
 # cloudphone-ultra
 
-2 核无 GPU ARM64 VPS 上的 Redroid 12 云手机：自研 HWC2 模块（NEON 2D 合成 + 脏矩形 I420 转码 → 共享内存 + Unix Socket 唤醒）+ 单进程 C++ Agent（HTTP `/offer` 信令 + libx264 + libopus + libdatachannel WebRTC/DataChannel + `/dev/uinput` 触控 & `adb` 注入回退）+ Coturn + 纯原生 WebRTC 前端。
+2 核无 GPU ARM64 VPS（甲骨文） 上的 Redroid 12 云手机：自研 HWC2 模块（NEON 2D 合成 + 脏矩形 I420 转码 → 共享内存 + Unix Socket 唤醒）+ 单进程 C++ Agent（HTTP `/offer` 信令 + libx264 + libopus + libdatachannel WebRTC/DataChannel + `/dev/uinput` 触控 & `adb` 注入回退）+ Coturn + 纯原生 WebRTC 前端。
 
 ---
 
