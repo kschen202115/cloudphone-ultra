@@ -19,7 +19,8 @@ cloudphone-ultra/
 ├── scripts/
 │   ├── build_deps.sh               # 安装依赖并编译安装 libdatachannel v0.21.2
 │   ├── build_agent.sh              # 编译 Agent → deploy/artifacts/cloudphone_agent
-│   └── build_hwc.sh                # 用 Android NDK 编译 HWC → deploy/artifacts/hwcomposer.redroid.so
+│   ├── build_hwc.sh                # 用 Android NDK 编译 HWC → deploy/artifacts/hwcomposer.redroid.so
+│   └── deploy_all.sh               # 一键部署（依赖检测/Agent 编译/拉取 Release HWC/宿主机优化/无 KVM 启动）
 └── deploy/
     ├── Dockerfile                  # redroid/redroid:12.0.0-latest + 自定义 HWC + Agent + 前端
     ├── docker-compose.yml          # redroid1（无 KVM）+ coturn
@@ -60,10 +61,19 @@ bash scripts/build_hwc.sh
 
 ### 3.2 一键部署与启动
 
+仓库已公开，可直接克隆并在 VPS 上运行一键脚本 `scripts/deploy_all.sh`（自动完成依赖检测、Agent 编译、从 GitHub Release 补齐 `hwcomposer.redroid.so`、宿主机优化、无 KVM 启动与二次瘦身）：
+
+```bash
+git clone [https://github.com/kschen202115/cloudphone-ultra.git](https://github.com/kschen202115/cloudphone-ultra.git) /opt/cloudphone-ultra
+cd /opt/cloudphone-ultra
+sudo bash scripts/deploy_all.sh
+```
+
 可通过环境变量自定义分辨率与帧率（默认 `720×1280`、`DPI=240`、`25fps`）：
 
 ```bash
 export REDROID_WIDTH=720 REDROID_HEIGHT=1280 REDROID_DPI=240 REDROID_FPS=25 CLOUDPHONE_BITRATE=1400
+sudo bash scripts/deploy_all.sh
 ```
 
 > 注意：调整分辨率后需重新运行 `bash deploy/optimize_host.sh` 以按新分辨率预创建 `hwc_fb.shm`，并重建/重启 `redroid1` 与 `cloudphone-agent.service`。
