@@ -30,7 +30,7 @@
   </style>
 </head>
 <body>
-  <h1>CloudPhone Ultra · 720×1280 @ 25fps</h1>
+  <h1>CloudPhone Ultra · <span id="spec-label">720×1280 @ 25fps</span></h1>
   <video id="screen" autoplay playsinline muted></video>
   <div id="status">未连接</div>
   <div class="bar">
@@ -48,8 +48,9 @@
     "use strict";
 
     // ---------------------------------------------------------------------
-    // Configuration -- keep TURN password in sync with deploy/turnserver.conf
-    // and the agent's CLOUDPHONE_TURN_PASS.
+    // 环境变量配置说明（可通过 deploy/optimize_host.sh 或 docker-compose.yml 调整）
+    //   REDROID_WIDTH / REDROID_HEIGHT / REDROID_DPI / REDROID_FPS
+    //   CLOUDPHONE_FPS / CLOUDPHONE_BITRATE
     // ---------------------------------------------------------------------
     const CONFIG = {
       FALLBACK_HOST: "82.70.224.161",   // used only when opened via file://
@@ -73,7 +74,8 @@
 
     const video = document.getElementById("screen");
     const statusEl = document.getElementById("status");
-    const W = CONFIG.W, H = CONFIG.H;
+    const specLabelEl = document.getElementById("spec-label");
+    let W = CONFIG.W, H = CONFIG.H;
 
     let pc = null;
     let dc = null;

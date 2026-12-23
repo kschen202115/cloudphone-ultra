@@ -60,6 +60,14 @@ bash scripts/build_hwc.sh
 
 ### 3.2 一键部署与启动
 
+可通过环境变量自定义分辨率与帧率（默认 `720×1280`、`DPI=240`、`25fps`）：
+
+```bash
+export REDROID_WIDTH=720 REDROID_HEIGHT=1280 REDROID_DPI=240 REDROID_FPS=25 CLOUDPHONE_BITRATE=1400
+```
+
+> 注意：调整分辨率后需重新运行 `bash deploy/optimize_host.sh` 以按新分辨率预创建 `hwc_fb.shm`，并重建/重启 `redroid1` 与 `cloudphone-agent.service`。
+
 ```bash
 # 1) 上传项目到 VPS（本地执行）
 scp -r cloudphone-ultra root@<VPS_IP>:/opt/

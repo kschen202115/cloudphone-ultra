@@ -103,7 +103,9 @@ echo "== [4/7] agent environment + pre-created shared memory =="
 # open this existing file (agent also binds the notify socket in this dir).
 install -d -m 0755 "${DATA_DIR}/local/tmp"
 SHM_FILE="${DATA_DIR}/local/tmp/hwc_fb.shm"
-SHM_SIZE=$((64 + 720 * 1280 * 3 / 2))
+REDROID_W="${REDROID_WIDTH:-720}"
+REDROID_H="${REDROID_HEIGHT:-1280}"
+SHM_SIZE=$((64 + REDROID_W * REDROID_H * 3 / 2))
 if [ ! -e "${SHM_FILE}" ]; then
     truncate -s "${SHM_SIZE}" "${SHM_FILE}"
 fi
@@ -123,8 +125,8 @@ CLOUDPHONE_TURN_HOST=127.0.0.1
 CLOUDPHONE_TURN_PORT=3478
 CLOUDPHONE_TURN_USER=${TURN_USER}
 CLOUDPHONE_TURN_PASS=${TURN_PASS}
-CLOUDPHONE_FPS=25
-CLOUDPHONE_BITRATE=1400
+CLOUDPHONE_FPS=${CLOUDPHONE_FPS:-${REDROID_FPS:-25}}
+CLOUDPHONE_BITRATE=${CLOUDPHONE_BITRATE:-1400}
 CLOUDPHONE_LOG_LEVEL=1
 EOF
 chmod 600 /etc/cloudphone/agent.env

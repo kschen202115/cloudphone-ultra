@@ -20,10 +20,10 @@ services:
       - "127.0.0.1:5555:5555"
     command:
       - androidboot.redroid_gpu_mode=guest
-      - androidboot.redroid_width=720
-      - androidboot.redroid_height=1280
-      - androidboot.redroid_dpi=240
-      - androidboot.redroid_fps=25
+      - androidboot.redroid_width=${REDROID_WIDTH:-720}
+      - androidboot.redroid_height=${REDROID_HEIGHT:-1280}
+      - androidboot.redroid_dpi=${REDROID_DPI:-240}
+      - androidboot.redroid_fps=${REDROID_FPS:-25}
 
   coturn:
     image: coturn/coturn:latest
