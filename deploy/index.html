@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>CloudPhone Ultra (WebRTC + DataChannel)</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      background: #111; color: #eee; margin: 0; padding: 16px;
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    }
+    h1 { font-size: 15px; font-weight: 500; margin: 0; color: #bbb; }
+    video {
+      width: 360px; height: 640px; max-height: 72vh; background: #000;
+      border: 1px solid #333; border-radius: 6px; cursor: pointer;
+      touch-action: none; user-select: none; -webkit-user-select: none;
+      object-fit: contain;
+    }
+    .bar { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    button {
+      padding: 7px 14px; cursor: pointer; border-radius: 6px;
+      border: 1px solid #444; background: #222; color: #eee; font-size: 14px;
+    }
+    button:active { background: #333; }
+    #status { font-size: 12px; color: #9ad; min-height: 16px; text-align: center; max-width: 360px; }
+    .hint { font-size: 11px; color: #666; text-align: center; max-width: 380px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <h1>CloudPhone Ultra · 720×1280 @ 25fps</h1>
+  <video id="screen" autoplay playsinline muted></video>
+  <div id="status">未连接</div>
+  <div class="bar">
+    <button id="btn-back" type="button">返回</button>
+    <button id="btn-home" type="button">主页</button>
+    <button id="btn-recents" type="button">多任务</button>
+    <button id="btn-reconnect" type="button">重新连接</button>
+  </div>
+  <div class="hint">
+    页面由 cloudphone_agent 直接提供时无需修改；若单独打开本文件，请确认脚本内嵌的
+    TURN 地址/密码与 VPS 上的 turnserver.conf 一致。
+  </div>
+
+  <script>
+    "use strict";
+
+    // ---------------------------------------------------------------------
+    // Configuration -- keep TURN password in sync with deploy/turnserver.conf
+    // and the agent's CLOUDPHONE_TURN_PASS.
+    // ---------------------------------------------------------------------
+    const CONFIG = {
+      FALLBACK_HOST: "82.70.224.161",   // used only when opened via file://
+      SIGNAL_PORT: 8080,
+      TURN_PORT: 3478,
+      TURN_USER: "webrtcuser",
+      TURN_PASS: "CpUltra_Turn_7f3K9xQ2",
+      STUN: "stun:stun.l.google.com:19302",
+      W: 720,
+      H: 1280,
+      ICE_GATHER_TIMEOUT_MS: 3500
+    };
+
+    const PAGE_HOST = (location.hostname && location.hostname !== "localhost")
+      ? location.hostname : CONFIG.FALLBACK_HOST;
+    // When served by the agent itself, use same-origin (works behind any proxy
+    // or HTTPS domain); when opened from disk, talk to the VPS directly.
+    const SIGNAL_BASE = (location.protocol === "http:" || location.protocol === "https:")
+      ? location.origin
+      : `http://${PAGE_HOST}:${CONFIG.SIGNAL_PORT}`;
+
+    const video = document.getElementById("screen");
+    const statusEl = document.getElementById("status");
+    const W = CONFIG.W, H = CONFIG.H;
+
+    let pc = null;
+    let dc = null;
+    let currentSession = 0;
+
+    function setStatus(text) { statusEl.textContent = text; }
+
+    // 6-byte binary TouchPacket (little-endian):
+    //   u8 type (0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y
+    // Must stay byte-for-byte identical to cloudphone_agent.cpp.
+    function sendTouch(type, slot, x, y) {
+      if (!dc || dc.readyState !== "open") return false;
+      const buf = new ArrayBuffer(6);
+      const view = new DataView(buf);
+      view.setUint8(0, type);
+      view.setUint8(1, slot);
+      view.setUint16(2, Math.max(0, Math.min(65535, x | 0)), true);
+      view.setUint16(4, Math.max(0, Math.min(65535, y | 0)), true);
+      try {
+        dc.send(buf);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+    function sendKey(linuxKeyCode) { sendTouch(3, 0, linuxKeyCode, 0); }
+
+    function iceServers() {
+      const list = [];
+      if (CONFIG.STUN) list.push({ urls: CONFIG.STUN });
+      const host = PAGE_HOST;
+      list.push({
+        urls: [
+          `turn:${host}:${CONFIG.TURN_PORT}?transport=udp`,
+          `turn:${host}:${CONFIG.TURN_PORT}?transport=tcp`
+        ],
+        username: CONFIG.TURN_USER,
+        credential: CONFIG.TURN_PASS
+      });
+      return list;
+    }
+
+    function waitForIceGathering(p, timeoutMs) {
+      if (p.iceGatheringState === "complete") return Promise.resolve();
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          p.removeEventListener("icegatheringstatechange", onChange);
+          clearTimeout(timer);
+          resolve();
+        };
+        const onChange = () => { if (p.iceGatheringState === "complete") finish(); };
+        const timer = setTimeout(finish, timeoutMs);
+        p.addEventListener("icegatheringstatechange", onChange);
+      });
+    }
+
+    function cleanupPeer() {
+      if (dc) {
+        try { dc.close(); } catch (e) {}
+        dc = null;
+      }
+      if (pc) {
+        try { pc.close(); } catch (e) {}
+        pc = null;
+      }
+    }
+
+    async function connect() {
+      const session = ++currentSession;
+      cleanupPeer();
+      setStatus("创建 WebRTC 会话…");
+      video.srcObject = null;
+
+      const peer = new RTCPeerConnection({
+        iceServers: iceServers(),
+        bundlePolicy: "max-bundle"
+      });
+      pc = peer;
+
+      peer.addTransceiver("video", { direction: "recvonly" });
+      peer.ontrack = (e) => {
+        if (session !== currentSession) return;
+        // libdatachannel sends a=msid so e.streams[0] exists; fall back to a
+        // fresh MediaStream around the track for browsers that don't populate it.
+        if (e.streams && e.streams[0]) {
+          video.srcObject = e.streams[0];
+        } else {
+          video.srcObject = new MediaStream([e.track]);
+        }
+        video.play().catch(() => {});
+        setStatus("收到视频流");
+      };
+
+      // Reliable ordered channel: touch down/move/up must never be lost or
+      // reordered (a lost "up" would leave a finger stuck on screen).
+      const channel = peer.createDataChannel("touch", { ordered: true });
+      dc = channel;
+      channel.onopen = () => {
+        if (session !== currentSession) return;
+        setStatus("已连接（视频 + 触控）");
+      };
+      channel.onclose = () => {
+        if (session !== currentSession) return;
+        setStatus("触控通道已关闭");
+      };
+      channel.onerror = () => {
+        if (session !== currentSession) return;
+        setStatus("触控通道错误");
+      };
+
+      peer.onconnectionstatechange = () => {
+        if (session !== currentSession) return;
+        const st = peer.connectionState;
+        if (st === "connected") {
+          setStatus(dc && dc.readyState === "open" ? "已连接（视频 + 触控）" : "已连接，等待触控通道…");
+        } else if (st === "disconnected") {
+          setStatus("连接中断，尝试恢复…");
+        } else if (st === "failed") {
+          setStatus("连接失败：请检查 8080/3478/49152-49200 端口与 TURN 配置");
+        } else if (st === "closed") {
+          setStatus("连接已关闭");
+        } else if (st === "connecting") {
+          setStatus("连接中…");
+        }
+      };
+
+      peer.oniceconnectionstatechange = () => {
+        if (session !== currentSession) return;
+        if (peer.iceConnectionState === "failed") {
+          setStatus("ICE 失败：VPS 需放行 UDP 3478 与 49152-49200（或改用 TURN）");
+        }
+      };
+
+      try {
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription(offer);
+        // Non-trickle signaling: the agent only accepts a complete SDP in
+        // POST /offer, so wait until our candidates are inside localDescription.
+        await waitForIceGathering(peer, CONFIG.ICE_GATHER_TIMEOUT_MS);
+        if (session !== currentSession) return;
+        const sdp = peer.localDescription ? peer.localDescription.sdp : offer.sdp;
+
+        setStatus("发送 offer 并等待 answer…");
+        const res = await fetch(`${SIGNAL_BASE}/offer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/sdp" },
+          body: sdp
+        });
+        if (session !== currentSession) return;
+        const text = await res.text();
+        if (!res.ok) throw new Error(`/offer HTTP ${res.status}: ${text.trim()}`);
+        await peer.setRemoteDescription({ type: "answer", sdp: text });
+        if (session !== currentSession) return;
+        setStatus("已收到 answer，ICE 协商中…");
+      } catch (err) {
+        if (session !== currentSession) return;
+        console.error(err);
+        setStatus(`连接失败：${err && err.message ? err.message : err}`);
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Touch input
+    // ---------------------------------------------------------------------
+    let pressed = false;
+    let activePointerId = null;
+    let pendingMove = null;
+    let moveRaf = 0;
+
+    function mapXY(e) {
+      const r = video.getBoundingClientRect();
+      const vw = video.videoWidth || W;
+      const vh = video.videoHeight || H;
+      // video uses object-fit: contain; compute the displayed content box.
+      const scale = Math.min(r.width / vw, r.height / vh);
+      const cw = vw * scale, ch = vh * scale;
+      const ox = r.left + (r.width - cw) / 2;
+      const oy = r.top + (r.height - ch) / 2;
+      const x = Math.round((e.clientX - ox) / cw * W);
+      const y = Math.round((e.clientY - oy) / ch * H);
+      return [Math.max(0, Math.min(W - 1, x)), Math.max(0, Math.min(H - 1, y))];
+    }
+
+    function flushMove() {
+      moveRaf = 0;
+      if (!pressed || !pendingMove) return;
+      const [x, y] = pendingMove;
+      pendingMove = null;
+      sendTouch(1, 0, x, y);
+    }
+
+    video.addEventListener("pointerdown", (e) => {
+      if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;
+      e.preventDefault();
+      if (pressed) return;
+      pressed = true;
+      activePointerId = e.pointerId;
+      try { video.setPointerCapture(e.pointerId); } catch (err) {}
+      const [x, y] = mapXY(e);
+      sendTouch(0, 0, x, y);
+    });
+
+    video.addEventListener("pointermove", (e) => {
+      if (!pressed || e.pointerId !== activePointerId) return;
+      e.preventDefault();
+      pendingMove = mapXY(e);
+      if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
+    });
+
+    function releasePointer(e) {
+      if (!pressed || (e && e.pointerId !== activePointerId)) return;
+      pressed = false;
+      activePointerId = null;
+      pendingMove = null;
+      const [x, y] = e ? mapXY(e) : [W / 2, H / 2];
+      sendTouch(2, 0, x, y);
+    }
+
+    video.addEventListener("pointerup", releasePointer);
+    video.addEventListener("pointercancel", releasePointer);
+    video.addEventListener("lostpointercapture", releasePointer);
+    video.addEventListener("contextmenu", (e) => e.preventDefault());
+    window.addEventListener("blur", () => releasePointer(null));
+    document.addEventListener("visibilitychange", () => { if (document.hidden) releasePointer(null); });
+
+    document.getElementById("btn-back").addEventListener("click", () => sendKey(158));
+    document.getElementById("btn-home").addEventListener("click", () => sendKey(172));
+    document.getElementById("btn-recents").addEventListener("click", () => sendKey(580));
+    document.getElementById("btn-reconnect").addEventListener("click", () => connect());
+
+    connect();
+  </script>
+</body>
+</html>

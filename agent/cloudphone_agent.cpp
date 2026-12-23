@@ -1,0 +1,1577 @@
+// cloudphone_agent.cpp
+// -----------------------------------------------------------------------------
+// cloudphone-ultra: single-binary native agent for Redroid 12 (ARM64, GPU-less).
+//
+// One process, four jobs, all event-driven:
+//   1. Shared-memory consumer of the custom HWC's I420 frame buffer
+//      (/data/local/tmp/hwc_fb.shm) woken by a 1-byte Unix datagram
+//      (/data/local/tmp/hwc_notify.sock).  A static screen = 0 wakeups = 0 % CPU.
+//   2. ARM64 NEON libx264 encoder (ultrafast / zerolatency / baseline / 1 thread),
+//      encodes only when the HWC published a new frame (VFR, capped at 25 fps).
+//   3. libdatachannel WebRTC answerer: built-in HTTP server exposes POST /offer
+//      (SDP offer -> SDP answer, ICE gathering completed before replying),
+//      sends H.264 RTP (packetizer + RTCP SR + NACK responder + PLI handler).
+//   4. DataChannel "touch" -> 6-byte binary TouchPacket -> /dev/uinput
+//      (multi-touch Protocol B + Android key events).  No ADB, no scrcpy, no
+//      JSON, no polling.
+//
+// Build: see CMakeLists.txt and ../scripts/build_agent.sh
+// -----------------------------------------------------------------------------
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <linux/uinput.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <x264.h>
+#include <rtc/rtc.hpp>
+
+// Small portability shims so the agent can also be compiled on macOS for local
+// signaling tests.  The production target is Linux (Debian ARM64).
+#ifdef __APPLE__
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
+#ifndef SOCK_NONBLOCK
+#define SOCK_NONBLOCK 0
+#endif
+static inline int accept4(int fd, sockaddr* addr, socklen_t* len, int flags) {
+    int cfd = accept(fd, addr, len);
+    if (cfd >= 0 && (flags & SOCK_CLOEXEC)) fcntl(cfd, F_SETFD, FD_CLOEXEC);
+    return cfd;
+}
+static inline int pipe2(int fds[2], int flags) {
+    if (pipe(fds) != 0) return -1;
+    if (flags & O_CLOEXEC) {
+        fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    }
+    if (flags & O_NONBLOCK) {
+        fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+        fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
+    }
+    return 0;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Shared memory layout -- MUST match hwc_patch/hwc_fastpath.h byte for byte.
+// ---------------------------------------------------------------------------
+namespace hwcfast {
+struct alignas(64) ShmFrameHeader {
+    std::atomic<uint64_t> seq;
+    uint32_t width;
+    uint32_t height;
+    uint32_t yuv_size;
+    uint32_t damage_x;
+    uint32_t damage_y;
+    uint32_t damage_w;
+    uint32_t damage_h;
+};
+static_assert(sizeof(ShmFrameHeader) == 64, "ShmFrameHeader layout mismatch");
+}  // namespace hwcfast
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+static std::mutex g_log_mutex;
+static int g_log_level = 1;  // 0 = quiet, 1 = info, 2 = debug
+
+static void LogMsg(const char* level, const char* fmt, ...) {
+    auto now = std::chrono::system_clock::now();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+    time_t t = std::chrono::system_clock::to_time_t(now);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char ts[32];
+    snprintf(ts, sizeof(ts), "%02d:%02d:%02d.%03d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
+             static_cast<int>(ms));
+    char msg[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    fprintf(stderr, "%s [%s] %s\n", ts, level, msg);
+    fflush(stderr);
+}
+#define LOGI(...) LogMsg("INFO", __VA_ARGS__)
+#define LOGW(...) LogMsg("WARN", __VA_ARGS__)
+#define LOGE(...) LogMsg("ERROR", __VA_ARGS__)
+#define LOGD(...) do { if (g_log_level >= 2) LogMsg("DEBUG", __VA_ARGS__); } while (0)
+
+// ---------------------------------------------------------------------------
+// Configuration (environment variables)
+// ---------------------------------------------------------------------------
+struct Config {
+    std::string shm_path = "/data/local/tmp/hwc_fb.shm";
+    std::string sock_path = "/data/local/tmp/hwc_notify.sock";
+    std::string listen_addr = "0.0.0.0";
+    int http_port = 8080;
+    std::string index_path = "/opt/cloudphone/index.html";
+
+    // ICE: STUN + TURN.  The agent talks to Coturn on loopback (reliable from
+    // inside a host-network container / host service); Coturn advertises the
+    // public IP via external-ip=.
+    std::string stun_url = "stun:stun.l.google.com:19302";
+    std::string turn_host = "127.0.0.1";
+    int turn_port = 3478;
+    std::string turn_user = "webrtcuser";
+    std::string turn_pass = "CpUltra_Turn_7f3K9xQ2";
+
+    int width = 720;
+    int height = 1280;
+    int fps = 25;
+    int bitrate_kbps = 1400;
+
+    std::string adb_serial = "127.0.0.1:5555";
+    bool adb_touch_fallback = true;
+    bool adb_touch_always = true;
+};
+
+static std::string EnvStr(const char* name, const std::string& def) {
+    const char* v = getenv(name);
+    return (v && *v) ? std::string(v) : def;
+}
+
+static int EnvInt(const char* name, int def) {
+    const char* v = getenv(name);
+    if (!v || !*v) return def;
+    int x = atoi(v);
+    return x > 0 ? x : def;
+}
+
+static Config LoadConfig() {
+    Config c;
+    c.shm_path = EnvStr("CLOUDPHONE_SHM", c.shm_path);
+    c.sock_path = EnvStr("CLOUDPHONE_SOCK", c.sock_path);
+    c.listen_addr = EnvStr("CLOUDPHONE_LISTEN", c.listen_addr);
+    c.http_port = EnvInt("CLOUDPHONE_PORT", c.http_port);
+    c.index_path = EnvStr("CLOUDPHONE_INDEX", c.index_path);
+    c.stun_url = EnvStr("CLOUDPHONE_STUN", c.stun_url);
+    c.turn_host = EnvStr("CLOUDPHONE_TURN_HOST", c.turn_host);
+    c.turn_port = EnvInt("CLOUDPHONE_TURN_PORT", c.turn_port);
+    c.turn_user = EnvStr("CLOUDPHONE_TURN_USER", c.turn_user);
+    c.turn_pass = EnvStr("CLOUDPHONE_TURN_PASS", c.turn_pass);
+    c.width = EnvInt("CLOUDPHONE_WIDTH", c.width) & ~1;
+    c.height = EnvInt("CLOUDPHONE_HEIGHT", c.height) & ~1;
+    c.fps = std::min(60, std::max(5, EnvInt("CLOUDPHONE_FPS", c.fps)));
+    c.bitrate_kbps = std::min(8000, std::max(300, EnvInt("CLOUDPHONE_BITRATE", c.bitrate_kbps)));
+    c.adb_serial = EnvStr("CLOUDPHONE_ADB_SERIAL", c.adb_serial);
+    int adb_mode = EnvInt("CLOUDPHONE_ADB_TOUCH", 2);
+    c.adb_touch_fallback = (adb_mode != 0);
+    c.adb_touch_always = (adb_mode >= 2);
+    g_log_level = EnvInt("CLOUDPHONE_LOG_LEVEL", 1);
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// Binary touch protocol (6 bytes, little-endian) -- matches deploy/index.html
+//   type: 0 = down, 1 = move, 2 = up, 3 = key
+//   slot: 0..9
+//   x,y : screen coordinates (0..width, 0..height) or keycode in x when type==3
+// ---------------------------------------------------------------------------
+#pragma pack(push, 1)
+struct TouchPacket {
+    uint8_t type;
+    uint8_t slot;
+    uint16_t x;
+    uint16_t y;
+};
+#pragma pack(pop)
+static_assert(sizeof(TouchPacket) == 6, "TouchPacket must be 6 bytes");
+
+// ---------------------------------------------------------------------------
+// /dev/uinput multi-touch + key injector (Protocol Type B)
+// ---------------------------------------------------------------------------
+#ifndef KEY_APPSELECT
+#define KEY_APPSELECT 580
+#endif
+#ifndef KEY_HOMEPAGE
+#define KEY_HOMEPAGE 172
+#endif
+#ifndef KEY_BACK
+#define KEY_BACK 158
+#endif
+
+class UinputTouch {
+public:
+    ~UinputTouch() { Close(); }
+
+    bool Init(int max_x, int max_y) {
+        Close();
+        max_x_ = std::max(1, max_x);
+        max_y_ = std::max(1, max_y);
+        fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd_ < 0) {
+            LOGE("open /dev/uinput failed: %s", strerror(errno));
+            return false;
+        }
+        auto set = [this](unsigned long req, int val) {
+            if (ioctl(fd_, req, val) < 0) LOGD("uinput ioctl 0x%lx(%d) failed: %s", req, val, strerror(errno));
+        };
+        set(UI_SET_EVBIT, EV_KEY);
+        set(UI_SET_EVBIT, EV_ABS);
+        set(UI_SET_KEYBIT, BTN_TOUCH);
+        set(UI_SET_KEYBIT, KEY_BACK);
+        set(UI_SET_KEYBIT, KEY_HOMEPAGE);
+        set(UI_SET_KEYBIT, KEY_APPSELECT);
+        set(UI_SET_KEYBIT, KEY_POWER);
+        set(UI_SET_KEYBIT, KEY_VOLUMEUP);
+        set(UI_SET_KEYBIT, KEY_VOLUMEDOWN);
+        set(UI_SET_ABSBIT, ABS_MT_SLOT);
+        set(UI_SET_ABSBIT, ABS_MT_TRACKING_ID);
+        set(UI_SET_ABSBIT, ABS_MT_POSITION_X);
+        set(UI_SET_ABSBIT, ABS_MT_POSITION_Y);
+        set(UI_SET_ABSBIT, ABS_X);
+        set(UI_SET_ABSBIT, ABS_Y);
+        set(UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+
+        uinput_user_dev uidev{};
+        snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "%s", kDeviceName);
+        uidev.id.bustype = BUS_VIRTUAL;
+        uidev.id.vendor = 0x1;
+        uidev.id.product = 0x1;
+        uidev.id.version = 1;
+        uidev.absmin[ABS_MT_SLOT] = 0;
+        uidev.absmax[ABS_MT_SLOT] = kMaxSlots - 1;
+        uidev.absmin[ABS_MT_TRACKING_ID] = 0;
+        uidev.absmax[ABS_MT_TRACKING_ID] = 65535;
+        uidev.absmin[ABS_MT_POSITION_X] = 0;
+        uidev.absmax[ABS_MT_POSITION_X] = max_x_ - 1;
+        uidev.absmin[ABS_MT_POSITION_Y] = 0;
+        uidev.absmax[ABS_MT_POSITION_Y] = max_y_ - 1;
+        uidev.absmin[ABS_X] = 0;
+        uidev.absmax[ABS_X] = max_x_ - 1;
+        uidev.absmin[ABS_Y] = 0;
+        uidev.absmax[ABS_Y] = max_y_ - 1;
+
+        if (write(fd_, &uidev, sizeof(uidev)) != static_cast<ssize_t>(sizeof(uidev))) {
+            LOGE("uinput write device descriptor failed: %s", strerror(errno));
+            Close();
+            return false;
+        }
+        if (ioctl(fd_, UI_DEV_CREATE) < 0) {
+            LOGE("UI_DEV_CREATE failed: %s", strerror(errno));
+            Close();
+            return false;
+        }
+        LOGI("uinput touch device created: %s (%dx%d)", kDeviceName, max_x_, max_y_);
+        FixupDeviceNodePermissions();
+        return true;
+    }
+
+    bool valid() const { return fd_ >= 0; }
+
+    void Inject(const TouchPacket& p) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (fd_ < 0) return;
+        if (p.type == 3) {
+            uint16_t code = p.x;
+            Emit(EV_KEY, code, 1);
+            Emit(EV_SYN, SYN_REPORT, 0);
+            Emit(EV_KEY, code, 0);
+            Emit(EV_SYN, SYN_REPORT, 0);
+            return;
+        }
+        if (p.slot >= kMaxSlots) return;
+        const int slot = p.slot;
+        const int x = std::min<int>(max_x_ - 1, std::max(0, static_cast<int>(p.x)));
+        const int y = std::min<int>(max_y_ - 1, std::max(0, static_cast<int>(p.y)));
+        if (p.type == 0) {  // down
+            if (!slot_active_[slot]) {
+                slot_active_[slot] = true;
+                ++active_count_;
+                ++tracking_id_;
+                if (tracking_id_ > 65535) tracking_id_ = 1;
+                Emit(EV_ABS, ABS_MT_SLOT, slot);
+                Emit(EV_ABS, ABS_MT_TRACKING_ID, tracking_id_);
+            } else {
+                Emit(EV_ABS, ABS_MT_SLOT, slot);
+            }
+            Emit(EV_ABS, ABS_MT_POSITION_X, x);
+            Emit(EV_ABS, ABS_MT_POSITION_Y, y);
+            if (active_count_ == 1) Emit(EV_KEY, BTN_TOUCH, 1);
+            Emit(EV_SYN, SYN_REPORT, 0);
+        } else if (p.type == 1) {  // move
+            if (!slot_active_[slot]) return;  // ignore stray move
+            Emit(EV_ABS, ABS_MT_SLOT, slot);
+            Emit(EV_ABS, ABS_MT_POSITION_X, x);
+            Emit(EV_ABS, ABS_MT_POSITION_Y, y);
+            Emit(EV_SYN, SYN_REPORT, 0);
+        } else if (p.type == 2) {  // up
+            if (!slot_active_[slot]) return;
+            slot_active_[slot] = false;
+            if (active_count_ > 0) --active_count_;
+            Emit(EV_ABS, ABS_MT_SLOT, slot);
+            Emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
+            if (active_count_ == 0) Emit(EV_KEY, BTN_TOUCH, 0);
+            Emit(EV_SYN, SYN_REPORT, 0);
+        }
+    }
+
+private:
+    static constexpr int kMaxSlots = 10;
+    static constexpr const char* kDeviceName = "redroid-virtual-touch";
+
+    void Emit(uint16_t type, uint16_t code, int32_t value) {
+        input_event ev{};
+        ev.type = type;
+        ev.code = code;
+        ev.value = value;
+        ssize_t n = write(fd_, &ev, sizeof(ev));
+        (void)n;
+    }
+
+    // Android's InputReader (system uid) must be able to open the event node.
+    // udev inside the Redroid container does not know about host-created
+    // devices, so make the node world-readable as soon as it appears.
+    void FixupDeviceNodePermissions() {
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            bool found = false;
+            for (int i = 0; i < 64; ++i) {
+                char name_path[128];
+                snprintf(name_path, sizeof(name_path), "/sys/class/input/event%d/device/name", i);
+                int nfd = open(name_path, O_RDONLY | O_CLOEXEC);
+                if (nfd < 0) continue;
+                char buf[128] = {0};
+                ssize_t n = read(nfd, buf, sizeof(buf) - 1);
+                close(nfd);
+                if (n <= 0) continue;
+                while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = 0;
+                if (strcmp(buf, kDeviceName) == 0) {
+                    char dev_path[64];
+                    snprintf(dev_path, sizeof(dev_path), "/dev/input/event%d", i);
+                    if (chmod(dev_path, 0666) == 0) {
+                        LOGI("chmod 0666 %s", dev_path);
+                        found = true;
+                    }
+                }
+            }
+            if (found) return;
+            usleep(100 * 1000);
+        }
+        LOGW("could not find /dev/input/event* for %s (check /dev/input bind mount)", kDeviceName);
+    }
+
+    void Close() {
+        if (fd_ >= 0) {
+            ioctl(fd_, UI_DEV_DESTROY);
+            close(fd_);
+            fd_ = -1;
+        }
+    }
+
+private:
+    int fd_ = -1;
+    int max_x_ = 720, max_y_ = 1280;
+    std::mutex mutex_;
+    bool slot_active_[kMaxSlots] = {false};
+    int active_count_ = 0;
+    int tracking_id_ = 0;
+};
+
+// Fallback injector when Android EventHub cannot open /dev/input/event*.
+class AdbInjector {
+public:
+    static constexpr int kMaxSlots = 10;
+    void Configure(std::string serial, bool enabled) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        serial_ = std::move(serial);
+        enabled_ = enabled;
+    }
+    void Inject(const TouchPacket& p) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (!enabled_ || serial_.empty()) return;
+        if (p.type == 3) {
+            int keycode = 0;
+            switch (p.x) {
+                case KEY_BACK: keycode = 4; break;
+                case KEY_HOMEPAGE: keycode = 3; break;
+                case KEY_APPSELECT: keycode = 187; break;
+                case KEY_POWER: keycode = 26; break;
+                case KEY_VOLUMEUP: keycode = 24; break;
+                case KEY_VOLUMEDOWN: keycode = 25; break;
+                default: return;
+            }
+            RunAdbAsync("shell input keyevent " + std::to_string(keycode));
+            return;
+        }
+        if (p.slot >= kMaxSlots) return;
+        if (p.type == 0) {
+            slot_down_[p.slot] = true;
+            slot_start_x_[p.slot] = p.x;
+            slot_start_y_[p.slot] = p.y;
+            slot_last_x_[p.slot] = p.x;
+            slot_last_y_[p.slot] = p.y;
+            slot_down_ms_[p.slot] = NowMs();
+        } else if (p.type == 1) {
+            if (!slot_down_[p.slot]) return;
+            slot_last_x_[p.slot] = p.x;
+            slot_last_y_[p.slot] = p.y;
+        } else if (p.type == 2) {
+            if (!slot_down_[p.slot]) return;
+            slot_down_[p.slot] = false;
+            int x0 = slot_start_x_[p.slot], y0 = slot_start_y_[p.slot];
+            int x1 = slot_last_x_[p.slot], y1 = slot_last_y_[p.slot];
+            int dx = x1 - x0, dy = y1 - y0;
+            if (dx * dx + dy * dy < 18 * 18) {
+                RunAdbAsync("shell input tap " + std::to_string(x0) + " " + std::to_string(y0));
+            } else {
+                int dur = std::max(80, std::min(1500, static_cast<int>(NowMs() - slot_down_ms_[p.slot])));
+                RunAdbAsync("shell input swipe " + std::to_string(x0) + " " + std::to_string(y0) +
+                            " " + std::to_string(x1) + " " + std::to_string(y1) + " " + std::to_string(dur));
+            }
+        }
+    }
+private:
+    static uint64_t NowMs() {
+        using namespace std::chrono;
+        return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    }
+    void RunAdbAsync(const std::string& args) {
+        std::string cmd = "adb -s " + serial_ + " " + args + " >/dev/null 2>&1";
+        std::thread([cmd]() { int rc = std::system(cmd.c_str()); (void)rc; }).detach();
+    }
+    std::mutex mutex_;
+    std::string serial_ = "127.0.0.1:5555";
+    bool enabled_ = false;
+    bool slot_down_[kMaxSlots]{};
+    int slot_start_x_[kMaxSlots]{};
+    int slot_start_y_[kMaxSlots]{};
+    int slot_last_x_[kMaxSlots]{};
+    int slot_last_y_[kMaxSlots]{};
+    uint64_t slot_down_ms_[kMaxSlots]{};
+};
+
+// ---------------------------------------------------------------------------
+// libx264 encoder (ARM64 NEON, 1 thread, baseline, zerolatency)
+// ---------------------------------------------------------------------------
+class FastX264Encoder {
+public:
+    ~FastX264Encoder() { Close(); }
+
+    bool Init(int w, int h, int fps, int bitrate_kbps) {
+        Close();
+        width_ = w;
+        height_ = h;
+        fps_ = fps;
+        pts_ = 0;
+        x264_param_t param;
+        x264_param_default_preset(&param, "ultrafast", "zerolatency");
+        param.i_width = w;
+        param.i_height = h;
+        param.i_csp = X264_CSP_I420;
+        param.i_fps_num = fps;
+        param.i_fps_den = 1;
+        param.i_timebase_num = 1;
+        param.i_timebase_den = fps;
+        param.b_vfr_input = 0;
+
+        param.i_threads = 1;
+        param.b_sliced_threads = 0;
+        param.b_cabac = 0;
+        param.b_deblocking_filter = 0;
+        param.i_bframe = 0;
+        param.i_scenecut_threshold = 0;
+        // Periodic real IDRs (NOT intra-refresh) so a newly connected browser
+        // and RTCP PLI/FIR requests can always be satisfied.
+        param.b_intra_refresh = 0;
+        param.i_keyint_max = fps * 2;
+        param.i_keyint_min = fps;
+        param.b_repeat_headers = 1;
+        param.b_annexb = 1;
+        param.i_nal_hrd = X264_NAL_HRD_NONE;
+
+        param.rc.i_rc_method = X264_RC_ABR;
+        param.rc.i_bitrate = bitrate_kbps;
+        param.rc.i_vbv_max_bitrate = bitrate_kbps * 12 / 10;
+        param.rc.i_vbv_buffer_size = bitrate_kbps / 2;
+
+        if (x264_param_apply_profile(&param, "baseline") < 0) {
+            LOGE("x264_param_apply_profile(baseline) failed");
+            return false;
+        }
+        enc_ = x264_encoder_open(&param);
+        if (!enc_) {
+            LOGE("x264_encoder_open failed");
+            return false;
+        }
+        x264_picture_init(&pic_in_);
+        pic_in_.img.i_csp = X264_CSP_I420;
+        pic_in_.img.i_plane = 3;
+        pic_in_.img.i_stride[0] = w;
+        pic_in_.img.i_stride[1] = w / 2;
+        pic_in_.img.i_stride[2] = w / 2;
+        LOGI("x264 ready: %dx%d @ %d fps, %d kbps, threads=1, baseline", w, h, fps, bitrate_kbps);
+        return true;
+    }
+
+    bool valid() const { return enc_ != nullptr; }
+    int width() const { return width_; }
+    int height() const { return height_; }
+
+    // `yuv_base` points at the Y plane in shared memory (zero copy).
+    bool EncodeFromShm(uint8_t* yuv_base, bool force_idr, std::vector<uint8_t>& out_annexb) {
+        if (!enc_ || !yuv_base) return false;
+        pic_in_.img.plane[0] = yuv_base;
+        pic_in_.img.plane[1] = yuv_base + static_cast<size_t>(width_) * height_;
+        pic_in_.img.plane[2] = pic_in_.img.plane[1] + (static_cast<size_t>(width_) * height_) / 4;
+        pic_in_.i_pts = pts_++;
+        pic_in_.i_type = force_idr ? X264_TYPE_IDR : X264_TYPE_AUTO;
+
+        x264_nal_t* nals = nullptr;
+        int i_nals = 0;
+        x264_picture_t pic_out;
+        x264_picture_init(&pic_out);
+        int frame_size = x264_encoder_encode(enc_, &nals, &i_nals, &pic_in_, &pic_out);
+        if (frame_size <= 0) return false;
+        out_annexb.resize(static_cast<size_t>(frame_size));
+        size_t offset = 0;
+        for (int i = 0; i < i_nals; ++i) {
+            if (offset + nals[i].i_payload > out_annexb.size()) break;
+            memcpy(out_annexb.data() + offset, nals[i].p_payload, static_cast<size_t>(nals[i].i_payload));
+            offset += static_cast<size_t>(nals[i].i_payload);
+        }
+        out_annexb.resize(offset);
+        return offset > 0;
+    }
+
+private:
+    void Close() {
+        if (enc_) {
+            x264_encoder_close(enc_);
+            enc_ = nullptr;
+        }
+    }
+    x264_t* enc_ = nullptr;
+    x264_picture_t pic_in_{};
+    int width_ = 0, height_ = 0, fps_ = 25;
+    int64_t pts_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 server (POSIX sockets, one request per connection)
+// ---------------------------------------------------------------------------
+struct HttpHandlers {
+    std::function<std::string(const std::string& offer_sdp, std::string& error)> on_offer;
+    std::function<std::string()> on_status_json;
+    std::function<std::string()> on_index_html;
+};
+
+class HttpServer {
+public:
+    ~HttpServer() { Stop(); }
+
+    bool Start(const std::string& addr, int port, HttpHandlers handlers) {
+        handlers_ = std::move(handlers);
+        listen_fd_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (listen_fd_ < 0) {
+            LOGE("http socket() failed: %s", strerror(errno));
+            return false;
+        }
+        int one = 1;
+        setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(static_cast<uint16_t>(port));
+        if (addr.empty() || addr == "0.0.0.0") {
+            sa.sin_addr.s_addr = htonl(INADDR_ANY);
+        } else if (inet_pton(AF_INET, addr.c_str(), &sa.sin_addr) != 1) {
+            LOGE("invalid listen address %s", addr.c_str());
+            close(listen_fd_);
+            listen_fd_ = -1;
+            return false;
+        }
+        if (bind(listen_fd_, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) < 0) {
+            LOGE("http bind %s:%d failed: %s", addr.c_str(), port, strerror(errno));
+            close(listen_fd_);
+            listen_fd_ = -1;
+            return false;
+        }
+        if (listen(listen_fd_, 16) < 0) {
+            LOGE("http listen failed: %s", strerror(errno));
+            close(listen_fd_);
+            listen_fd_ = -1;
+            return false;
+        }
+        stop_.store(false);
+        thread_ = std::thread([this]() { Loop(); });
+        LOGI("HTTP signaling listening on %s:%d", addr.c_str(), port);
+        return true;
+    }
+
+    void Stop() {
+        stop_.store(true);
+        if (listen_fd_ >= 0) {
+            shutdown(listen_fd_, SHUT_RDWR);
+            close(listen_fd_);
+            listen_fd_ = -1;
+        }
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    static std::string ToLower(std::string s) {
+        for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    static void SendAll(int fd, const std::string& data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            sent += static_cast<size_t>(n);
+        }
+    }
+
+    static void SendResponse(int fd, int status, const char* reason, const std::string& content_type,
+                             const std::string& body, bool cors = true) {
+        std::string out;
+        out.reserve(256 + body.size());
+        out += "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n";
+        out += "Content-Type: " + content_type + "\r\n";
+        out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        out += "Connection: close\r\n";
+        out += "Cache-Control: no-store\r\n";
+        if (cors) {
+            out += "Access-Control-Allow-Origin: *\r\n";
+            out += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+            out += "Access-Control-Allow-Headers: Content-Type\r\n";
+        }
+        out += "\r\n";
+        out += body;
+        SendAll(fd, out);
+    }
+
+    void HandleClient(int fd) {
+        timeval tv{8, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        std::string data;
+        data.reserve(4096);
+        char buf[4096];
+        size_t header_end = std::string::npos;
+        while (data.size() < 64 * 1024) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            data.append(buf, static_cast<size_t>(n));
+            header_end = data.find("\r\n\r\n");
+            if (header_end != std::string::npos) break;
+        }
+        if (header_end == std::string::npos) {
+            SendResponse(fd, 400, "Bad Request", "text/plain", "bad request\n");
+            return;
+        }
+        std::string head = data.substr(0, header_end);
+        size_t line_end = head.find("\r\n");
+        std::string request_line = head.substr(0, line_end == std::string::npos ? head.size() : line_end);
+        std::string method, path, version;
+        {
+            size_t p1 = request_line.find(' ');
+            size_t p2 = p1 == std::string::npos ? std::string::npos : request_line.find(' ', p1 + 1);
+            if (p1 == std::string::npos || p2 == std::string::npos) {
+                SendResponse(fd, 400, "Bad Request", "text/plain", "bad request line\n");
+                return;
+            }
+            method = request_line.substr(0, p1);
+            path = request_line.substr(p1 + 1, p2 - p1 - 1);
+            version = request_line.substr(p2 + 1);
+        }
+        size_t qpos = path.find('?');
+        if (qpos != std::string::npos) path = path.substr(0, qpos);
+
+        size_t content_length = 0;
+        {
+            size_t pos = line_end == std::string::npos ? head.size() : line_end + 2;
+            while (pos < head.size()) {
+                size_t eol = head.find("\r\n", pos);
+                if (eol == std::string::npos) eol = head.size();
+                std::string line = head.substr(pos, eol - pos);
+                size_t colon = line.find(':');
+                if (colon != std::string::npos) {
+                    std::string key = ToLower(line.substr(0, colon));
+                    std::string val = line.substr(colon + 1);
+                    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
+                    if (key == "content-length") content_length = static_cast<size_t>(strtoull(val.c_str(), nullptr, 10));
+                }
+                pos = eol + 2;
+            }
+        }
+        if (content_length > 2 * 1024 * 1024) {
+            SendResponse(fd, 413, "Payload Too Large", "text/plain", "offer too large\n");
+            return;
+        }
+        std::string body = data.substr(header_end + 4);
+        while (body.size() < content_length) {
+            ssize_t n = recv(fd, buf, std::min(sizeof(buf), content_length - body.size()), 0);
+            if (n <= 0) break;
+            body.append(buf, static_cast<size_t>(n));
+        }
+        if (body.size() > content_length) body.resize(content_length);
+
+        if (method == "OPTIONS") {
+            SendResponse(fd, 204, "No Content", "text/plain", "");
+            return;
+        }
+        if (method == "GET" && path == "/healthz") {
+            std::string json = handlers_.on_status_json ? handlers_.on_status_json() : "{\"status\":\"ok\"}";
+            SendResponse(fd, 200, "OK", "application/json", json);
+            return;
+        }
+        if (method == "GET" && (path == "/" || path == "/index.html")) {
+            std::string html = handlers_.on_index_html ? handlers_.on_index_html() : "";
+            if (html.empty()) {
+                SendResponse(fd, 404, "Not Found", "text/plain", "index.html not found\n");
+            } else {
+                SendResponse(fd, 200, "OK", "text/html; charset=utf-8", html);
+            }
+            return;
+        }
+        if (method == "POST" && path == "/offer") {
+            if (!handlers_.on_offer) {
+                SendResponse(fd, 500, "Internal Server Error", "text/plain", "no offer handler\n");
+                return;
+            }
+            if (body.find("v=0") == std::string::npos) {
+                SendResponse(fd, 400, "Bad Request", "text/plain", "body must be an SDP offer\n");
+                return;
+            }
+            std::string error;
+            std::string answer;
+            try {
+                answer = handlers_.on_offer(body, error);
+            } catch (const std::exception& e) {
+                error = e.what();
+            } catch (...) {
+                error = "unknown exception";
+            }
+            if (answer.empty()) {
+                SendResponse(fd, 500, "Internal Server Error", "text/plain",
+                             "offer failed: " + (error.empty() ? std::string("unknown") : error) + "\n");
+            } else {
+                SendResponse(fd, 200, "OK", "application/sdp", answer);
+            }
+            return;
+        }
+        SendResponse(fd, 404, "Not Found", "text/plain", "not found\n");
+    }
+
+    void Loop() {
+        while (!stop_.load()) {
+            pollfd pfd{listen_fd_, POLLIN, 0};
+            int ret = poll(&pfd, 1, 200);
+            if (ret <= 0) continue;
+            if (!(pfd.revents & POLLIN)) continue;
+            sockaddr_in ca{};
+            socklen_t clen = sizeof(ca);
+            int cfd = accept4(listen_fd_, reinterpret_cast<sockaddr*>(&ca), &clen, SOCK_CLOEXEC);
+            if (cfd < 0) continue;
+            HandleClient(cfd);
+            close(cfd);
+        }
+    }
+
+    HttpHandlers handlers_;
+    int listen_fd_ = -1;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+// ---------------------------------------------------------------------------
+// Session + Agent
+// ---------------------------------------------------------------------------
+struct Session {
+    std::string id;
+    std::shared_ptr<rtc::PeerConnection> pc;
+    std::shared_ptr<rtc::Track> track;
+    std::shared_ptr<rtc::RtpPacketizationConfig> rtp_config;
+    std::shared_ptr<rtc::RtcpSrReporter> sr_reporter;
+    std::atomic<bool> track_open{false};
+    std::atomic<bool> closed{false};
+    std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_sr_time = std::chrono::steady_clock::now();
+    std::atomic<uint64_t> frames_sent{0};
+    std::mutex dc_mutex;
+    std::shared_ptr<rtc::DataChannel> dc;
+};
+
+class Agent {
+public:
+    explicit Agent(Config cfg) : cfg_(std::move(cfg)) {}
+
+    ~Agent() { Shutdown(); }
+
+    int Run() {
+        rtc::InitLogger(g_log_level >= 2 ? rtc::LogLevel::Debug : rtc::LogLevel::Warning);
+
+        // 1. Touch injector (non-fatal: video still works without it).
+        bool uinput_ok = touch_.Init(cfg_.width, cfg_.height);
+        if (!uinput_ok) {
+            LOGW("continuing without /dev/uinput touch injection");
+        }
+        bool adb_enabled = cfg_.adb_touch_fallback && (cfg_.adb_touch_always || !uinput_ok);
+        adb_touch_.Configure(cfg_.adb_serial, adb_enabled);
+        if (adb_enabled) {
+            LOGI("adb touch enabled for %s (always=%s)", cfg_.adb_serial.c_str(), cfg_.adb_touch_always ? "true" : "false");
+        }
+
+        // 2. Prepare shared memory file (pre-created 0666 so the HWC running
+        //    as Android's system user can open it inside /data/local/tmp).
+        if (!OpenShm()) return 1;
+
+        // 3. Notify socket (0666 so the HWC can sendto it).
+        if (!OpenNotifySocket()) return 1;
+
+        // 4. Wake pipe for signaling/PLI events.
+        if (pipe2(wake_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
+            LOGE("pipe2 failed: %s", strerror(errno));
+            return 1;
+        }
+
+        // 5. Encoder with fallback dimensions; re-initialised once the HWC
+        //    header reports the real geometry.
+        if (!encoder_.Init(cfg_.width, cfg_.height, cfg_.fps, cfg_.bitrate_kbps)) return 1;
+
+        // 6. Signals.
+        signal(SIGPIPE, SIG_IGN);
+        struct sigaction sa{};
+        sa.sa_handler = &Agent::SignalHandler;
+        sa.sa_flags = 0;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+        g_agent_instance = this;
+
+        // 7. HTTP signaling.
+        HttpHandlers handlers;
+        handlers.on_offer = [this](const std::string& offer, std::string& err) {
+            return HandleOffer(offer, err);
+        };
+        handlers.on_status_json = [this]() { return StatusJson(); };
+        handlers.on_index_html = [this]() { return LoadIndexHtml(); };
+        if (!http_.Start(cfg_.listen_addr, cfg_.http_port, std::move(handlers))) return 1;
+
+        LOGI("agent running: shm=%s sock=%s", cfg_.shm_path.c_str(), cfg_.sock_path.c_str());
+
+        // 8. Event loop (blocks in poll(): zero CPU while the screen is idle).
+        MainLoop();
+        Shutdown();
+        return 0;
+    }
+
+private:
+    static void SignalHandler(int) {
+        if (g_agent_instance) g_agent_instance->stop_.store(true);
+        if (g_agent_instance && g_agent_instance->wake_pipe_[1] >= 0) {
+            uint8_t b = 1;
+            ssize_t n = write(g_agent_instance->wake_pipe_[1], &b, 1);
+            (void)n;
+        }
+    }
+
+    // ---- shared memory ----------------------------------------------------
+    static void EnsureParentDir(const std::string& file_path) {
+        std::error_code ec;
+        auto parent = std::filesystem::path(file_path).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    }
+
+    bool OpenShm() {
+        EnsureParentDir(cfg_.shm_path);
+        int fd = open(cfg_.shm_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            LOGE("open shm %s failed: %s", cfg_.shm_path.c_str(), strerror(errno));
+            return false;
+        }
+        fchmod(fd, 0666);
+        const size_t initial_size = sizeof(hwcfast::ShmFrameHeader) +
+                                    static_cast<size_t>(cfg_.width) * cfg_.height * 3 / 2;
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) < initial_size) {
+            (void)ftruncate(fd, static_cast<off_t>(initial_size));
+        }
+        if (!MapShmFd(fd, initial_size)) {
+            close(fd);
+            return false;
+        }
+        shm_w_ = cfg_.width;
+        shm_h_ = cfg_.height;
+        LOGI("shm mapped: %s (%dx%d, %zu bytes)", cfg_.shm_path.c_str(), shm_w_, shm_h_, shm_size_);
+        return true;
+    }
+
+    bool MapShmFd(int fd, size_t size) {
+        void* p = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) {
+            LOGE("mmap shm failed: %s", strerror(errno));
+            return false;
+        }
+        if (shm_ptr_) munmap(shm_ptr_, shm_size_);
+        if (shm_fd_ >= 0) close(shm_fd_);
+        shm_fd_ = fd;
+        shm_ptr_ = p;
+        shm_size_ = size;
+        hdr_ = reinterpret_cast<hwcfast::ShmFrameHeader*>(p);
+        yuv_ = reinterpret_cast<uint8_t*>(p) + sizeof(hwcfast::ShmFrameHeader);
+        return true;
+    }
+
+    // Re-open if the file was replaced, and follow geometry changes.
+    void CheckShmStillValid() {
+        if (shm_fd_ < 0) return;
+        struct stat st_fd{}, st_path{};
+        if (fstat(shm_fd_, &st_fd) != 0) return;
+        if (stat(cfg_.shm_path.c_str(), &st_path) != 0) return;
+        if (st_fd.st_ino != st_path.st_ino || st_fd.st_dev != st_path.st_dev) {
+            LOGW("shm file replaced on disk, re-mapping");
+            int fd = open(cfg_.shm_path.c_str(), O_RDWR | O_CLOEXEC);
+            if (fd < 0) return;
+            size_t size = static_cast<size_t>(std::max<off_t>(st_path.st_size, 0));
+            if (size >= sizeof(hwcfast::ShmFrameHeader) &&
+                size >= sizeof(hwcfast::ShmFrameHeader) + 64ull * 64ull * 3 / 2) {
+                if (MapShmFd(fd, size)) {
+                    LOGI("shm re-mapped (%zu bytes)", shm_size_);
+                } else {
+                    close(fd);
+                }
+            } else {
+                close(fd);
+            }
+        }
+    }
+
+    void MaybeAdoptShmGeometry() {
+        if (!hdr_) return;
+        uint32_t w = hdr_->width;
+        uint32_t h = hdr_->height;
+        if (w < 64 || h < 64 || w > 4096 || h > 4096) return;
+        if ((w & 1) || (h & 1)) return;
+        size_t need = sizeof(hwcfast::ShmFrameHeader) + static_cast<size_t>(w) * h * 3 / 2;
+        if (static_cast<int>(w) == shm_w_ && static_cast<int>(h) == shm_h_ && shm_size_ >= need) return;
+        struct stat st{};
+        if (shm_fd_ < 0 || fstat(shm_fd_, &st) != 0 || static_cast<size_t>(st.st_size) < need) {
+            LOGW("HWC reports %ux%u but shm file is too small", w, h);
+            return;
+        }
+        int dupfd = dup(shm_fd_);
+        if (dupfd < 0) return;
+        if (!MapShmFd(dupfd, need)) {
+            close(dupfd);
+            return;
+        }
+        shm_w_ = static_cast<int>(w);
+        shm_h_ = static_cast<int>(h);
+        LOGI("HWC geometry: %dx%d", shm_w_, shm_h_);
+        encoder_.Init(shm_w_, shm_h_, cfg_.fps, cfg_.bitrate_kbps);
+    }
+
+    // ---- notify socket ----------------------------------------------------
+    bool OpenNotifySocket() {
+        EnsureParentDir(cfg_.sock_path);
+        unlink(cfg_.sock_path.c_str());
+        notify_fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (notify_fd_ < 0) {
+            LOGE("notify socket() failed: %s", strerror(errno));
+            return false;
+        }
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (cfg_.sock_path.size() >= sizeof(addr.sun_path)) {
+            LOGE("notify socket path too long: %s", cfg_.sock_path.c_str());
+            return false;
+        }
+        strncpy(addr.sun_path, cfg_.sock_path.c_str(), sizeof(addr.sun_path) - 1);
+        if (bind(notify_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            LOGE("bind %s failed: %s", cfg_.sock_path.c_str(), strerror(errno));
+            return false;
+        }
+        chmod(cfg_.sock_path.c_str(), 0666);
+        LOGI("notify socket bound: %s", cfg_.sock_path.c_str());
+        return true;
+    }
+
+    // ---- HTTP handlers ----------------------------------------------------
+    std::string LoadIndexHtml() {
+        std::ifstream f(cfg_.index_path, std::ios::binary);
+        if (!f) return "";
+        std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        return s;
+    }
+
+    std::string StatusJson() {
+        uint64_t seq = hdr_ ? hdr_->seq.load(std::memory_order_acquire) : 0;
+        bool track_open = false;
+        {
+            std::lock_guard<std::mutex> lk(session_mutex_);
+            if (session_) track_open = session_->track_open.load();
+        }
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "{\"status\":\"ok\",\"seq\":%llu,\"width\":%d,\"height\":%d,"
+                 "\"frames_encoded\":%llu,\"frames_sent\":%llu,\"track_open\":%s,"
+                 "\"uinput\":%s}",
+                 static_cast<unsigned long long>(seq), shm_w_, shm_h_,
+                 static_cast<unsigned long long>(frames_encoded_.load()),
+                 static_cast<unsigned long long>(frames_sent_.load()), track_open ? "true" : "false",
+                 touch_.valid() ? "true" : "false");
+        return std::string(buf);
+    }
+
+    // ---- ICE servers ------------------------------------------------------
+    static bool DisabledValue(const std::string& v) {
+        return v.empty() || v == "none" || v == "off" || v == "0" || v == "-";
+    }
+
+    rtc::Configuration BuildRtcConfig() {
+        rtc::Configuration config;
+        config.disableAutoNegotiation = true;
+        if (!DisabledValue(cfg_.stun_url)) {
+            try {
+                config.iceServers.emplace_back(cfg_.stun_url);
+            } catch (const std::exception& e) {
+                LOGW("ignoring invalid STUN URL '%s': %s", cfg_.stun_url.c_str(), e.what());
+            }
+        }
+        if (!DisabledValue(cfg_.turn_host) && !DisabledValue(cfg_.turn_pass)) {
+            try {
+                config.iceServers.emplace_back(cfg_.turn_host, static_cast<uint16_t>(cfg_.turn_port),
+                                               cfg_.turn_user, cfg_.turn_pass,
+                                               rtc::IceServer::RelayType::TurnUdp);
+                config.iceServers.emplace_back(cfg_.turn_host, static_cast<uint16_t>(cfg_.turn_port),
+                                               cfg_.turn_user, cfg_.turn_pass,
+                                               rtc::IceServer::RelayType::TurnTcp);
+            } catch (const std::exception& e) {
+                LOGW("ignoring TURN config: %s", e.what());
+            }
+        }
+        return config;
+    }
+
+    struct OfferVideo {
+        std::string mid;
+        int pt = -1;
+        std::string profile_level_id = "42e01f";
+    };
+
+    static std::string ToLowerStr(std::string s) {
+        for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    static bool ParseOfferVideo(const rtc::Description& desc, OfferVideo* out) {
+        for (unsigned i = 0; i < desc.mediaCount(); ++i) {
+            auto m = desc.media(i);
+            auto* media_ptr = std::get_if<const rtc::Description::Media*>(&m);
+            if (!media_ptr || !*media_ptr) continue;
+            const rtc::Description::Media* media = *media_ptr;
+            if (media->type() != "video") continue;
+            out->mid = media->mid();
+            int fallback_pt = -1;
+            std::string fallback_profile = "42e01f";
+            int chosen_pt = -1;
+            std::string chosen_profile = "42e01f";
+            for (int pt : media->payloadTypes()) {
+                auto* map = media->rtpMap(pt);
+                if (!map) continue;
+                if (ToLowerStr(map->format) != "h264") continue;
+                if (map->clockRate != 90000) continue;
+                std::string profile = "42e01f";
+                bool pkt_mode_1 = false;
+                for (const auto& f : map->fmtps) {
+                    std::string lower = ToLowerStr(f);
+                    size_t pos = lower.find("profile-level-id=");
+                    if (pos != std::string::npos && pos + 17 + 6 <= lower.size()) {
+                        profile = lower.substr(pos + 17, 6);
+                    }
+                    if (lower.find("packetization-mode=1") != std::string::npos) pkt_mode_1 = true;
+                }
+                if (fallback_pt < 0) {
+                    fallback_pt = pt;
+                    fallback_profile = profile;
+                }
+                if (pkt_mode_1 && profile == "42e01f") {
+                    chosen_pt = pt;
+                    chosen_profile = profile;
+                    break;
+                }
+                if (pkt_mode_1 && chosen_pt < 0) {
+                    chosen_pt = pt;
+                    chosen_profile = profile;
+                }
+            }
+            if (chosen_pt < 0) {
+                chosen_pt = fallback_pt;
+                chosen_profile = fallback_profile;
+            }
+            if (chosen_pt < 0) return false;
+            out->pt = chosen_pt;
+            out->profile_level_id = chosen_profile;
+            return true;
+        }
+        return false;
+    }
+
+    std::shared_ptr<Session> CurrentSession() {
+        std::lock_guard<std::mutex> lk(session_mutex_);
+        return session_;
+    }
+
+    void WakeMain() {
+        if (wake_pipe_[1] >= 0) {
+            uint8_t b = 1;
+            ssize_t n = write(wake_pipe_[1], &b, 1);
+            (void)n;
+        }
+    }
+
+    void ReplaceSession(const std::shared_ptr<Session>& sess) {
+        std::shared_ptr<Session> old;
+        {
+            std::lock_guard<std::mutex> lk(session_mutex_);
+            old = std::move(session_);
+            session_ = sess;
+        }
+        if (old && old != sess) {
+            old->closed.store(true);
+            old->track_open.store(false);
+            try {
+                if (old->pc) old->pc->close();
+            } catch (const std::exception& e) {
+                LOGW("closing old peer connection: %s", e.what());
+            } catch (...) {
+            }
+        }
+    }
+
+    // Full signaling handshake: SDP offer -> libdatachannel answer with ICE
+    // candidates gathered (non-trickle POST /offer).
+    std::string HandleOffer(const std::string& offer_sdp, std::string& error) {
+        try {
+            rtc::Description offer(offer_sdp, "offer");
+            OfferVideo ov;
+            if (!ParseOfferVideo(offer, &ov)) {
+                error = "offer has no H.264 video media section";
+                return "";
+            }
+            LOGI("offer: video mid=%s payloadType=%d profile=%s", ov.mid.c_str(), ov.pt,
+                 ov.profile_level_id.c_str());
+
+            rtc::Configuration config = BuildRtcConfig();
+            auto pc = std::make_shared<rtc::PeerConnection>(config);
+            auto sess = std::make_shared<Session>();
+            sess->pc = pc;
+
+            std::random_device rd;
+            std::mt19937 gen(rd());
+            uint32_t ssrc = gen();
+            if (ssrc == 0) ssrc = 0x12345678u;
+            char cname[64];
+            snprintf(cname, sizeof(cname), "cp-%08x", ssrc);
+            char sess_id[64];
+            snprintf(sess_id, sizeof(sess_id), "sess-%08x", ssrc);
+            sess->id = sess_id;
+            const std::string msid = "cloudphone";
+            const std::string track_id = "video0";
+            std::weak_ptr<Session> weak_sess = sess;
+
+            pc->onStateChange([weak_sess, id = sess->id](rtc::PeerConnection::State state) {
+                const char* s = "?";
+                switch (state) {
+                    case rtc::PeerConnection::State::New: s = "New"; break;
+                    case rtc::PeerConnection::State::Connecting: s = "Connecting"; break;
+                    case rtc::PeerConnection::State::Connected: s = "Connected"; break;
+                    case rtc::PeerConnection::State::Disconnected: s = "Disconnected"; break;
+                    case rtc::PeerConnection::State::Failed: s = "Failed"; break;
+                    case rtc::PeerConnection::State::Closed: s = "Closed"; break;
+                }
+                LOGI("[%s] PeerConnection state: %s", id.c_str(), s);
+                if (auto s_ptr = weak_sess.lock()) {
+                    if (state == rtc::PeerConnection::State::Failed ||
+                        state == rtc::PeerConnection::State::Closed ||
+                        state == rtc::PeerConnection::State::Disconnected) {
+                        s_ptr->track_open.store(false);
+                    }
+                }
+            });
+            pc->onGatheringStateChange([id = sess->id](rtc::PeerConnection::GatheringState state) {
+                LOGD("[%s] ICE gathering state: %d", id.c_str(), static_cast<int>(state));
+            });
+            pc->onDataChannel([this, weak_sess](std::shared_ptr<rtc::DataChannel> dc) {
+                auto sess = weak_sess.lock();
+                if (!sess) return;
+                LOGI("[%s] DataChannel opened by browser: label=%s", sess->id.c_str(),
+                     dc->label().c_str());
+                {
+                    std::lock_guard<std::mutex> lk(sess->dc_mutex);
+                    sess->dc = dc;
+                }
+                dc->onClosed([weak_sess, label = dc->label()]() {
+                    if (auto s = weak_sess.lock()) {
+                        LOGI("[%s] DataChannel closed: %s", s->id.c_str(), label.c_str());
+                        std::lock_guard<std::mutex> lk(s->dc_mutex);
+                        s->dc.reset();
+                    }
+                });
+                dc->onMessage([this, weak_sess](rtc::message_variant data) {
+                    auto* bin = std::get_if<rtc::binary>(&data);
+                    if (!bin || bin->size() < sizeof(TouchPacket)) return;
+                    const uint8_t* b = reinterpret_cast<const uint8_t*>(bin->data());
+                    TouchPacket pkt;
+                    pkt.type = b[0];
+                    pkt.slot = b[1];
+                    pkt.x = static_cast<uint16_t>(b[2] | (static_cast<uint16_t>(b[3]) << 8));
+                    pkt.y = static_cast<uint16_t>(b[4] | (static_cast<uint16_t>(b[5]) << 8));
+                    LOGD("touch packet: type=%u slot=%u x=%u y=%u", pkt.type, pkt.slot, pkt.x, pkt.y);
+                    touch_.Inject(pkt);
+                    adb_touch_.Inject(pkt);
+                });
+            });
+
+            // Apply the browser offer first so libdatachannel creates the
+            // incoming track with the right mid; addTrack() with the same mid
+            // then replaces its description with our send-only H.264 one.
+            pc->setRemoteDescription(offer);
+
+            rtc::Description::Video video(ov.mid, rtc::Description::Direction::SendOnly);
+            std::string profile = "profile-level-id=" + ov.profile_level_id +
+                                  ";packetization-mode=1;level-asymmetry-allowed=1";
+            video.addH264Codec(ov.pt, profile);
+            video.addSSRC(ssrc, cname, msid, track_id);
+            auto track = pc->addTrack(video);
+
+            auto rtp_config = std::make_shared<rtc::RtpPacketizationConfig>(
+                ssrc, cname, static_cast<uint8_t>(ov.pt), rtc::H264RtpPacketizer::defaultClockRate);
+            auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(
+                rtc::NalUnit::Separator::StartSequence, rtp_config);
+            auto sr_reporter = std::make_shared<rtc::RtcpSrReporter>(rtp_config);
+            packetizer->addToChain(sr_reporter);
+            packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+            packetizer->addToChain(std::make_shared<rtc::PliHandler>([this]() {
+                LOGD("PLI/FIR received from browser -> forcing IDR");
+                force_idr_.store(true);
+                WakeMain();
+            }));
+            track->setMediaHandler(packetizer);
+            track->onOpen([this, weak_sess]() {
+                auto s = weak_sess.lock();
+                if (!s) return;
+                LOGI("[%s] video track open (DTLS/SRTP ready) -> forcing IDR", s->id.c_str());
+                force_idr_.store(true);
+                WakeMain();
+            });
+            track->onClosed([weak_sess]() {
+                if (auto s = weak_sess.lock()) {
+                    s->track_open.store(false);
+                    LOGI("[%s] video track closed", s->id.c_str());
+                }
+            });
+
+            sess->track = track;
+            sess->rtp_config = rtp_config;
+            sess->sr_reporter = sr_reporter;
+            sess->start_time = std::chrono::steady_clock::now();
+            sess->last_sr_time = sess->start_time;
+
+            pc->setLocalDescription(rtc::Description::Type::Answer);
+
+            // Non-trickle signaling: wait for ICE gathering so the answer SDP
+            // contains every host/srflx/relay candidate.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+            while (pc->gatheringState() != rtc::PeerConnection::GatheringState::Complete &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (pc->gatheringState() != rtc::PeerConnection::GatheringState::Complete) {
+                LOGW("[%s] ICE gathering timeout; returning partial answer", sess->id.c_str());
+            }
+            auto local = pc->localDescription();
+            if (!local) {
+                error = "no local description";
+                return "";
+            }
+            std::string answer = std::string(*local);
+            ReplaceSession(sess);
+            force_idr_.store(true);
+            WakeMain();
+            LOGI("[%s] answer ready (%zu bytes), gathering=%d", sess->id.c_str(), answer.size(),
+                 static_cast<int>(pc->gatheringState()));
+            return answer;
+        } catch (const std::exception& e) {
+            error = e.what();
+            LOGE("HandleOffer exception: %s", error.c_str());
+            return "";
+        } catch (...) {
+            error = "unknown exception";
+            return "";
+        }
+    }
+
+    // ---- encoding / sending ----------------------------------------------
+    bool SendEncodedFrame(const std::shared_ptr<Session>& sess, const std::vector<uint8_t>& data) {
+        if (!sess || !sess->track || data.empty()) return false;
+        if (!sess->track->isOpen()) {
+            sess->track_open.store(false);
+            return false;
+        }
+        // VFR-safe RTP timestamp from wall clock (90 kHz).
+        auto now = std::chrono::steady_clock::now();
+        int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now - sess->start_time).count();
+        uint64_t ticks = static_cast<uint64_t>(us) * 9 / 100;  // 90 ticks per millisecond
+        sess->rtp_config->timestamp =
+            static_cast<uint32_t>(sess->rtp_config->startTimestamp + ticks);
+
+        auto since_sr = std::chrono::duration_cast<std::chrono::milliseconds>(now - sess->last_sr_time).count();
+        if (since_sr >= 1000) {
+            sess->sr_reporter->setNeedsToReport();
+            sess->last_sr_time = now;
+        }
+        try {
+            if (sess->track->send(reinterpret_cast<const rtc::byte*>(data.data()), data.size())) {
+                sess->frames_sent.fetch_add(1);
+                frames_sent_.fetch_add(1);
+                if (!sess->track_open.exchange(true)) {
+                    LOGI("[%s] first RTP frame sent (%zu bytes, IDR path active)", sess->id.c_str(),
+                         data.size());
+                }
+                return true;
+            }
+        } catch (const std::exception& e) {
+            LOGW("[%s] track send failed: %s", sess->id.c_str(), e.what());
+        }
+        return false;
+    }
+
+    void DrainFd(int fd) {
+        uint8_t buf[256];
+        while (recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
+        }
+    }
+
+    void DrainPipe(int fd) {
+        uint8_t buf[64];
+        while (read(fd, buf, sizeof(buf)) > 0) {
+        }
+    }
+
+    void MainLoop() {
+        const auto min_interval = std::chrono::microseconds(1000000 / cfg_.fps);
+        auto next_allowed = std::chrono::steady_clock::now();
+        uint64_t last_seq = 0;
+        bool header_ready = false;
+        auto last_housekeeping = std::chrono::steady_clock::now();
+        std::vector<uint8_t> encoded;
+        encoded.reserve(256 * 1024);
+
+        while (!stop_.load()) {
+            pollfd pfds[2];
+            pfds[0] = {notify_fd_, POLLIN, 0};
+            pfds[1] = {wake_pipe_[0], POLLIN, 0};
+            int ret = poll(pfds, 2, 1000);
+            if (stop_.load()) break;
+            bool woken = false;
+            if (ret > 0) {
+                if (pfds[0].revents & POLLIN) {
+                    DrainFd(notify_fd_);
+                    woken = true;
+                }
+                if (pfds[1].revents & POLLIN) {
+                    DrainPipe(wake_pipe_[0]);
+                    woken = true;
+                }
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_housekeeping > std::chrono::seconds(1)) {
+                last_housekeeping = now;
+                CheckShmStillValid();
+            }
+            if (!hdr_) continue;
+
+            if (!header_ready) {
+                if (hdr_->width == 0 || hdr_->height == 0) {
+                    if (woken) LOGD("shm header not initialised by HWC yet");
+                    continue;
+                }
+                MaybeAdoptShmGeometry();
+                shm_w_ = static_cast<int>(hdr_->width);
+                shm_h_ = static_cast<int>(hdr_->height);
+                header_ready = true;
+                last_seq = hdr_->seq.load(std::memory_order_acquire);
+                LOGI("HWC frame header ready: %dx%d yuv=%u seq=%llu", shm_w_, shm_h_, hdr_->yuv_size,
+                     static_cast<unsigned long long>(last_seq));
+            }
+            if (!woken) continue;
+
+            auto sess = CurrentSession();
+            if (!sess || !sess->track || !sess->track->isOpen() || sess->closed.load()) {
+                // No viewer: drop pending frames cheaply, stay asleep.
+                last_seq = hdr_->seq.load(std::memory_order_acquire);
+                force_idr_.store(false);
+                continue;
+            }
+
+            // Rate limit to MAX_FPS; sleep until the next slot, then pick up the
+            // newest published frame (coalescing intermediate ones).
+            now = std::chrono::steady_clock::now();
+            if (now < next_allowed) {
+                std::this_thread::sleep_until(next_allowed);
+                if (stop_.load()) break;
+                // Drain wakeups that arrived while sleeping.
+                DrainFd(notify_fd_);
+                DrainPipe(wake_pipe_[0]);
+            }
+
+            uint64_t cur_seq = hdr_->seq.load(std::memory_order_acquire);
+            bool need_key = force_idr_.exchange(false);
+            if (cur_seq == last_seq && !need_key) continue;
+            last_seq = cur_seq;
+            next_allowed = std::chrono::steady_clock::now() + min_interval;
+
+            if (encoder_.width() != shm_w_ || encoder_.height() != shm_h_) {
+                encoder_.Init(shm_w_, shm_h_, cfg_.fps, cfg_.bitrate_kbps);
+            }
+            if (encoder_.EncodeFromShm(yuv_, need_key, encoded)) {
+                frames_encoded_.fetch_add(1);
+                if (need_key) LOGD("encoded IDR frame (%zu bytes)", encoded.size());
+                SendEncodedFrame(sess, encoded);
+            }
+        }
+    }
+
+    void Shutdown() {
+        stop_.store(true);
+        if (g_agent_instance == this) g_agent_instance = nullptr;
+        http_.Stop();
+        {
+            std::lock_guard<std::mutex> lk(session_mutex_);
+            if (session_) {
+                session_->closed.store(true);
+                try {
+                    if (session_->pc) session_->pc->close();
+                } catch (...) {
+                }
+                session_.reset();
+            }
+        }
+        if (shm_ptr_) {
+            munmap(shm_ptr_, shm_size_);
+            shm_ptr_ = nullptr;
+            hdr_ = nullptr;
+            yuv_ = nullptr;
+        }
+        if (shm_fd_ >= 0) {
+            close(shm_fd_);
+            shm_fd_ = -1;
+        }
+        if (notify_fd_ >= 0) {
+            close(notify_fd_);
+            notify_fd_ = -1;
+        }
+        if (wake_pipe_[0] >= 0) {
+            close(wake_pipe_[0]);
+            wake_pipe_[0] = -1;
+        }
+        if (wake_pipe_[1] >= 0) {
+            close(wake_pipe_[1]);
+            wake_pipe_[1] = -1;
+        }
+    }
+
+    Config cfg_;
+    UinputTouch touch_;
+    AdbInjector adb_touch_;
+    FastX264Encoder encoder_;
+    HttpServer http_;
+
+    int shm_fd_ = -1;
+    void* shm_ptr_ = nullptr;
+    size_t shm_size_ = 0;
+    hwcfast::ShmFrameHeader* hdr_ = nullptr;
+    uint8_t* yuv_ = nullptr;
+    int shm_w_ = 0;
+    int shm_h_ = 0;
+
+    int notify_fd_ = -1;
+    int wake_pipe_[2] = {-1, -1};
+
+    std::mutex session_mutex_;
+    std::shared_ptr<Session> session_;
+    std::atomic<bool> force_idr_{false};
+    std::atomic<bool> stop_{false};
+    std::atomic<uint64_t> frames_encoded_{0};
+    std::atomic<uint64_t> frames_sent_{0};
+
+    static Agent* g_agent_instance;
+};
+
+Agent* Agent::g_agent_instance = nullptr;
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf(
+                "cloudphone_agent - Redroid HWC -> x264 -> WebRTC -> uinput touch\n"
+                "Environment variables:\n"
+                "  CLOUDPHONE_SHM        shared memory path (default /data/local/tmp/hwc_fb.shm)\n"
+                "  CLOUDPHONE_SOCK       notify socket path (default /data/local/tmp/hwc_notify.sock)\n"
+                "  CLOUDPHONE_LISTEN     HTTP bind address (default 0.0.0.0)\n"
+                "  CLOUDPHONE_PORT       HTTP port (default 8080)\n"
+                "  CLOUDPHONE_INDEX      path to index.html served at / (default /opt/cloudphone/index.html)\n"
+                "  CLOUDPHONE_STUN       STUN URL (default stun:stun.l.google.com:19302, \"none\" disables)\n"
+                "  CLOUDPHONE_TURN_HOST  TURN host the agent contacts (default 127.0.0.1, \"none\" disables)\n"
+                "  CLOUDPHONE_TURN_PORT  TURN port (default 3478)\n"
+                "  CLOUDPHONE_TURN_USER  TURN username (default webrtcuser)\n"
+                "  CLOUDPHONE_TURN_PASS  TURN password\n"
+                "  CLOUDPHONE_FPS        max encode fps (default 25)\n"
+                "  CLOUDPHONE_BITRATE    x264 ABR bitrate kbps (default 1400)\n"
+                "  CLOUDPHONE_LOG_LEVEL  0 quiet, 1 info, 2 debug (default 1)\n");
+            return 0;
+        }
+    }
+    Config cfg = LoadConfig();
+    Agent agent(std::move(cfg));
+    return agent.Run();
+}

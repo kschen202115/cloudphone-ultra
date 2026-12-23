@@ -1,0 +1,16 @@
+[Unit]
+Description=CloudPhone Ultra native agent (HWC shm -> x264 -> WebRTC -> uinput)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/cloudphone/agent.env
+ExecStart=/usr/local/bin/cloudphone_agent
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

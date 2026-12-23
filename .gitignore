@@ -1,0 +1,21 @@
+# Build directories
+build/
+**/build/
+CMakeCache.txt
+CMakeFiles/
+*.o
+*.a
+*.so
+
+# Runtime & data
+deploy/data/
+data/
+*.log
+*.shm
+*.sock
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+*~ 
