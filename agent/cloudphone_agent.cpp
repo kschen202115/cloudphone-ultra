@@ -39,6 +39,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -63,6 +67,7 @@
 #ifdef HAVE_OPUS
 #include <opus/opus.h>
 #endif
+#include "audio_tap_protocol.h"
 
 // Small portability shims so the agent can also be compiled on macOS for local
 // signaling tests.  The production target is Linux (Debian ARM64).
@@ -1116,9 +1121,10 @@ private:
         return config;
     }
 
-    // Optional downlink audio config (PCM stream via Unix FIFO, Opus RTP).
+    // Optional downlink audio config (PCM stream via Unix FIFO or datagram socket, Opus RTP).
     struct AudioConfig {
         std::string fifo_path;
+        std::string sock_path;
         int sample_rate = 48000;
         int channels = 2;
         int bitrate_kbps = 64;
@@ -1130,6 +1136,8 @@ private:
         AudioConfig ac;
         const char* fifo = getenv("CLOUDPHONE_AUDIO_FIFO");
         if (fifo && *fifo) ac.fifo_path = fifo;
+        const char* sock = getenv("CLOUDPHONE_AUDIO_SOCK");
+        if (sock && *sock) ac.sock_path = sock;
         if (const char* v = getenv("CLOUDPHONE_AUDIO_RATE")) {
             int r = atoi(v);
             if (r == 8000 || r == 12000 || r == 16000 || r == 24000 || r == 48000) ac.sample_rate = r;
@@ -1146,7 +1154,7 @@ private:
             int hz = atoi(v);
             if (hz > 0 && hz < 20000) ac.tone_hz = hz;
         }
-        ac.enabled = !ac.fifo_path.empty() || ac.tone_hz > 0;
+        ac.enabled = !ac.fifo_path.empty() || !ac.sock_path.empty() || ac.tone_hz > 0;
         return ac;
     }
 
@@ -1628,6 +1636,38 @@ private:
             }
         }
 
+        int sock_fd = -1;
+        if (!audio_cfg_.sock_path.empty()) {
+            sock_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (sock_fd < 0) {
+                LOGW("audio sock create(%s) failed: %s", audio_cfg_.sock_path.c_str(), strerror(errno));
+            } else {
+                unlink(audio_cfg_.sock_path.c_str());
+                sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                if (audio_cfg_.sock_path.size() < sizeof(addr.sun_path)) {
+                    strncpy(addr.sun_path, audio_cfg_.sock_path.c_str(), sizeof(addr.sun_path) - 1);
+                    if (bind(sock_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+                        LOGW("audio sock bind(%s) failed: %s", audio_cfg_.sock_path.c_str(), strerror(errno));
+                        close(sock_fd);
+                        sock_fd = -1;
+                    } else {
+                        chmod(audio_cfg_.sock_path.c_str(), 0666);
+                        LOGI("audio tap socket bound: %s", audio_cfg_.sock_path.c_str());
+                    }
+                } else {
+                    LOGW("audio sock path too long: %s", audio_cfg_.sock_path.c_str());
+                    close(sock_fd);
+                    sock_fd = -1;
+                }
+            }
+        }
+
+        std::vector<int16_t> pcm_ring;
+        pcm_ring.reserve(static_cast<size_t>(rate) * ch * 2); // up to 1s buffered
+        std::vector<uint8_t> dgram_buf(65536);
+        uint64_t last_tap_seq = 0;
+
         std::vector<int16_t> pcm(static_cast<size_t>(frame_samples) * ch, 0);
         std::vector<uint8_t> opus_buf(4096);
         double phase = 0.0;
@@ -1637,8 +1677,50 @@ private:
         while (!stop_.load()) {
             next_tick += frame_dur;
             std::fill(pcm.begin(), pcm.end(), 0);
+            bool got_audio = false;
 
-            if (fifo_fd >= 0) {
+            if (sock_fd >= 0) {
+                while (!stop_.load()) {
+                    ssize_t n = recvfrom(sock_fd, dgram_buf.data(), dgram_buf.size(), MSG_DONTWAIT, nullptr, nullptr);
+                    if (n <= 0) break;
+                    if (static_cast<size_t>(n) < sizeof(audiotap::AudioPacketHeader)) continue;
+                    audiotap::AudioPacketHeader hdr{};
+                    memcpy(&hdr, dgram_buf.data(), sizeof(hdr));
+                    if (hdr.magic != audiotap::kAudioTapMagic || hdr.version != audiotap::kAudioTapVersion || hdr.format != 1) continue;
+                    const size_t avail = static_cast<size_t>(n) - sizeof(hdr);
+                    const size_t payload = std::min(static_cast<size_t>(hdr.payload_bytes), avail);
+                    if (hdr.seq != 0 && last_tap_seq != 0 && hdr.seq > last_tap_seq + 1) {
+                        LOGW("audio tap dropped %llu packets", static_cast<unsigned long long>(hdr.seq - last_tap_seq - 1));
+                    }
+                    last_tap_seq = hdr.seq;
+                    const int16_t* samples = reinterpret_cast<const int16_t*>(dgram_buf.data() + sizeof(hdr));
+                    const size_t sample_count = payload / sizeof(int16_t);
+                    const int src_ch = hdr.channels > 0 ? hdr.channels : ch;
+                    const int src_rate = hdr.sample_rate > 0 ? static_cast<int>(hdr.sample_rate) : rate;
+                    const size_t src_frames = sample_count / static_cast<size_t>(src_ch);
+                    if (src_rate == rate && src_ch == ch) {
+                        pcm_ring.insert(pcm_ring.end(), samples, samples + src_frames * static_cast<size_t>(ch));
+                    } else {
+                        for (size_t f = 0; f < src_frames; ++f) {
+                            for (int c = 0; c < ch; ++c) {
+                                int sc = c < src_ch ? c : 0;
+                                pcm_ring.push_back(samples[f * static_cast<size_t>(src_ch) + static_cast<size_t>(sc)]);
+                            }
+                        }
+                    }
+                    if (pcm_ring.size() > static_cast<size_t>(rate) * ch) {
+                        size_t drop = pcm_ring.size() - static_cast<size_t>(rate) * ch;
+                        pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + static_cast<ptrdiff_t>(drop));
+                    }
+                }
+            }
+
+            const size_t need_samples = static_cast<size_t>(frame_samples) * static_cast<size_t>(ch);
+            if (pcm_ring.size() >= need_samples) {
+                memcpy(pcm.data(), pcm_ring.data(), need_samples * sizeof(int16_t));
+                pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + static_cast<ptrdiff_t>(need_samples));
+                got_audio = true;
+            } else if (fifo_fd >= 0) {
                 size_t want_bytes = pcm.size() * sizeof(int16_t);
                 uint8_t* dst = reinterpret_cast<uint8_t*>(pcm.data());
                 size_t got = 0;

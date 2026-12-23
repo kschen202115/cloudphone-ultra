@@ -46,7 +46,15 @@
     <button id="btn-back" type="button">返回</button>
     <button id="btn-home" type="button">主页</button>
     <button id="btn-recents" type="button">多任务</button>
+    <button id="btn-vol-down" type="button">音量-</button>
+    <button id="btn-vol-up" type="button">音量+</button>
+    <button id="btn-mute" type="button">静音</button>
     <button id="btn-reconnect" type="button">重新连接</button>
+  </div>
+  <div class="bar">
+    <label for="vol-slider" style="font-size:12px;color:#aaa;">本地音量</label>
+    <input id="vol-slider" type="range" min="0" max="100" value="100" style="width:140px;">
+    <span id="vol-label" style="font-size:12px;color:#aaa;min-width:36px;">100%</span>
   </div>
   <div class="hint">
     页面由 cloudphone_agent 直接提供时无需修改；若单独打开本文件，请确认脚本内嵌的
@@ -366,6 +374,26 @@
     document.getElementById("btn-back").addEventListener("click", () => sendKey(158));
     document.getElementById("btn-home").addEventListener("click", () => sendKey(172));
     document.getElementById("btn-recents").addEventListener("click", () => sendKey(580));
+    document.getElementById("btn-vol-down").addEventListener("click", () => sendKey(114));
+    document.getElementById("btn-vol-up").addEventListener("click", () => sendKey(115));
+    const volSlider = document.getElementById("vol-slider");
+    const volLabel = document.getElementById("vol-label");
+    const btnMute = document.getElementById("btn-mute");
+    function applyVolume() {
+      const pct = Number(volSlider.value) || 0;
+      video.volume = pct / 100;
+      volLabel.textContent = `${pct}%`;
+      btnMute.textContent = (video.muted || pct === 0) ? "取消静音" : "静音";
+    }
+    volSlider.addEventListener("input", () => {
+      video.muted = false;
+      applyVolume();
+    });
+    btnMute.addEventListener("click", () => {
+      video.muted = !video.muted;
+      applyVolume();
+    });
+    applyVolume();
     document.getElementById("btn-reconnect").addEventListener("click", () => connect());
 
     syncSpecFromHealthz().then(() => { if (turnPassword) connect(); else setStatus("请输入 TURN 密码后点击连接"); });
