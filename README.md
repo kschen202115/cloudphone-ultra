@@ -74,10 +74,13 @@ cd /opt/cloudphone-ultra
 sudo bash scripts/deploy_all.sh
 ```
 
-可通过环境变量自定义分辨率与帧率（默认 `720×1280`、`DPI=240`、`25fps`）：
+可通过环境变量自定义分辨率、帧率及可选的容器 CPU/内存上限（默认分辨率 `720×1280`、`DPI=240`、`25fps`；`redroid1` 与 `coturn` 默认**不限制** CPU 和内存）：
 
 ```bash
 export REDROID_WIDTH=720 REDROID_HEIGHT=1280 REDROID_DPI=240 REDROID_FPS=25 CLOUDPHONE_BITRATE=1400
+# 可选：按需限制容器资源（不设置则默认不限制）
+# export REDROID_CPUS=1.5 REDROID_MEM_LIMIT=3g
+# export COTURN_CPUS=0.5 COTURN_MEM_LIMIT=512m
 sudo bash scripts/deploy_all.sh
 ```
 

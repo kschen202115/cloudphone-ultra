@@ -71,7 +71,33 @@ bash "${ROOT}/deploy/optimize_host.sh"
 set_adb_touch_mode
 
 echo "== [5/6] 构建并启动 redroid1 + coturn（无 KVM） =="
-(cd "${ROOT}/deploy" && docker compose up -d --build)
+COMPOSE_ARGS=(-f "${ROOT}/deploy/docker-compose.yml")
+LIMITS_FILE=""
+cleanup_limits_file() {
+  [ -n "${LIMITS_FILE}" ] && rm -f "${LIMITS_FILE}"
+}
+trap cleanup_limits_file EXIT
+if [ -n "${REDROID_CPUS:-}" ] || [ -n "${REDROID_MEM_LIMIT:-}" ] || [ -n "${COTURN_CPUS:-}" ] || [ -n "${COTURN_MEM_LIMIT:-}" ]; then
+  LIMITS_FILE="$(mktemp /tmp/cloudphone-limits.XXXXXX.yml)"
+  {
+    echo "services:"
+    if [ -n "${REDROID_CPUS:-}" ] || [ -n "${REDROID_MEM_LIMIT:-}" ]; then
+      echo "  redroid1:"
+      [ -n "${REDROID_CPUS:-}" ] && echo "    cpus: \"${REDROID_CPUS}\""
+      [ -n "${REDROID_MEM_LIMIT:-}" ] && echo "    mem_limit: ${REDROID_MEM_LIMIT}"
+    fi
+    if [ -n "${COTURN_CPUS:-}" ] || [ -n "${COTURN_MEM_LIMIT:-}" ]; then
+      echo "  coturn:"
+      [ -n "${COTURN_CPUS:-}" ] && echo "    cpus: \"${COTURN_CPUS}\""
+      [ -n "${COTURN_MEM_LIMIT:-}" ] && echo "    mem_limit: ${COTURN_MEM_LIMIT}"
+    fi
+  } > "${LIMITS_FILE}"
+  COMPOSE_ARGS+=(-f "${LIMITS_FILE}")
+  echo "[limits] redroid1(cpus=${REDROID_CPUS:-unlimited}, mem=${REDROID_MEM_LIMIT:-unlimited}) coturn(cpus=${COTURN_CPUS:-unlimited}, mem=${COTURN_MEM_LIMIT:-unlimited})"
+else
+  echo "[limits] redroid1 & coturn: CPU/memory unlimited (default)"
+fi
+(cd "${ROOT}/deploy" && docker compose "${COMPOSE_ARGS[@]}" up -d --build)
 
 echo "== [6/6] 等待 Android 启动、二次优化与关闭触摸调试 =="
 boot=""
