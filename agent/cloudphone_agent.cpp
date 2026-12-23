@@ -836,11 +836,15 @@ struct Session {
     std::shared_ptr<rtc::Track> track;
     std::shared_ptr<rtc::RtpPacketizationConfig> rtp_config;
     std::shared_ptr<rtc::RtcpSrReporter> sr_reporter;
+    std::shared_ptr<rtc::Track> audio_track;
+    std::shared_ptr<rtc::RtpPacketizationConfig> audio_rtp_config;
     std::atomic<bool> track_open{false};
+    std::atomic<bool> audio_track_open{false};
     std::atomic<bool> closed{false};
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_sr_time = std::chrono::steady_clock::now();
     std::atomic<uint64_t> frames_sent{0};
+    std::mutex audio_mutex;
     std::mutex dc_mutex;
     std::shared_ptr<rtc::DataChannel> dc;
 };
@@ -1098,7 +1102,19 @@ private:
         return config;
     }
 
-    struct OfferVideo {
+    // Optional downlink audio config (PCM stream via Unix socket/FIFO, Opus RTP).
+    struct AudioConfig {
+        std::string sock_path;
+        int sample_rate = 48000;
+        int channels = 2;
+        bool enabled = false;
+    };
+
+    struct OfferAudio {
+        std::string mid;
+        int pt = -1;
+        int clock_rate = 48000;
+    };
         std::string mid;
         int pt = -1;
         std::string profile_level_id = "42e01f";

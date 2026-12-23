@@ -190,17 +190,27 @@
       pc = peer;
 
       peer.addTransceiver("video", { direction: "recvonly" });
+      peer.addTransceiver("audio", { direction: "recvonly" });
+      let remoteStream = video.srcObject;
+      if (!(remoteStream instanceof MediaStream)) {
+        remoteStream = new MediaStream();
+        video.srcObject = remoteStream;
+      }
       peer.ontrack = (e) => {
         if (session !== currentSession) return;
-        // libdatachannel sends a=msid so e.streams[0] exists; fall back to a
-        // fresh MediaStream around the track for browsers that don't populate it.
         if (e.streams && e.streams[0]) {
           video.srcObject = e.streams[0];
         } else {
-          video.srcObject = new MediaStream([e.track]);
+          remoteStream.addTrack(e.track);
+          video.srcObject = remoteStream;
+        }
+        if (e.track.kind === "audio") {
+          video.muted = false;
+          setStatus("收到音视频流");
+        } else {
+          setStatus("收到视频流");
         }
         video.play().catch(() => {});
-        setStatus("收到视频流");
       };
 
       // Reliable ordered channel: touch down/move/up must never be lost or
