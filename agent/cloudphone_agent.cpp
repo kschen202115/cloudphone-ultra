@@ -1115,10 +1115,29 @@ private:
         int pt = -1;
         int clock_rate = 48000;
     };
-        std::string mid;
-        int pt = -1;
-        std::string profile_level_id = "42e01f";
-    };
+
+    static bool ParseOfferAudio(const rtc::Description& desc, OfferAudio* out) {
+        for (unsigned i = 0; i < desc.mediaCount(); ++i) {
+            auto m = desc.media(i);
+            auto* media_ptr = std::get_if<const rtc::Description::Media*>(&m);
+            if (!media_ptr || !*media_ptr) continue;
+            const rtc::Description::Media* media = *media_ptr;
+            if (media->type() != "audio") continue;
+            out->mid = media->mid();
+            for (int pt : media->payloadTypes()) {
+                auto* map = media->rtpMap(pt);
+                if (!map) continue;
+                if (ToLowerStr(map->format) == "opus") {
+                    out->pt = pt;
+                    out->clock_rate = map->clockRate > 0 ? map->clockRate : 48000;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    struct OfferVideo {
 
     static std::string ToLowerStr(std::string s) {
         for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
@@ -1340,6 +1359,36 @@ private:
             sess->track = track;
             sess->rtp_config = rtp_config;
             sess->sr_reporter = sr_reporter;
+
+            OfferAudio oa;
+            if (ParseOfferAudio(offer, &oa)) {
+                const uint32_t audio_ssrc = ssrc ^ 0x01000000u;
+                rtc::Description::Audio audio(oa.mid, rtc::Description::Direction::SendOnly);
+                audio.addOpusCodec(oa.pt);
+                audio.addSSRC(audio_ssrc, cname, msid, "audio0");
+                auto audio_track = pc->addTrack(audio);
+                auto audio_rtp_cfg = std::make_shared<rtc::RtpPacketizationConfig>(
+                    audio_ssrc, cname, static_cast<uint8_t>(oa.pt),
+                    rtc::OpusRtpPacketizer::defaultClockRate);
+                auto audio_pkt = std::make_shared<rtc::OpusRtpPacketizer>(audio_rtp_cfg);
+                audio_pkt->addToChain(std::make_shared<rtc::RtcpSrReporter>(audio_rtp_cfg));
+                audio_track->setMediaHandler(audio_pkt);
+                audio_track->onOpen([weak_sess]() {
+                    if (auto s = weak_sess.lock()) {
+                        s->audio_track_open.store(true);
+                        LOGI("[%s] audio track open (Opus/SRTP ready)", s->id.c_str());
+                    }
+                });
+                audio_track->onClosed([weak_sess]() {
+                    if (auto s = weak_sess.lock()) {
+                        s->audio_track_open.store(false);
+                        LOGI("[%s] audio track closed", s->id.c_str());
+                    }
+                });
+                sess->audio_track = audio_track;
+                sess->audio_rtp_config = audio_rtp_cfg;
+            }
+
             sess->start_time = std::chrono::steady_clock::now();
             sess->last_sr_time = sess->start_time;
 
