@@ -114,9 +114,16 @@ if [ "$(stat -c %s "${SHM_FILE}" 2>/dev/null || echo 0)" -lt "${SHM_SIZE}" ]; th
 fi
 chmod 666 "${SHM_FILE}"
 echo "pre-created ${SHM_FILE} ($(stat -c %s "${SHM_FILE}") bytes, mode 666)"
+EXISTING_ADB_TOUCH="1"
+if [ -f /etc/cloudphone/agent.env ]; then
+  v="$(grep -E '^CLOUDPHONE_ADB_TOUCH=' /etc/cloudphone/agent.env | tail -n1 | cut -d= -f2- || true)"
+  [ -n "${v}" ] && EXISTING_ADB_TOUCH="${v}"
+fi
 cat >/etc/cloudphone/agent.env <<EOF
 CLOUDPHONE_SHM=${DATA_DIR}/local/tmp/hwc_fb.shm
 CLOUDPHONE_SOCK=${DATA_DIR}/local/tmp/hwc_notify.sock
+CLOUDPHONE_AUDIO_SOCK=${DATA_DIR}/local/tmp/audio_pcm.sock
+CLOUDPHONE_ADB_TOUCH=${CLOUDPHONE_ADB_TOUCH:-${EXISTING_ADB_TOUCH}}
 CLOUDPHONE_LISTEN=0.0.0.0
 CLOUDPHONE_PORT=8080
 CLOUDPHONE_INDEX=/opt/cloudphone/index.html
