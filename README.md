@@ -43,7 +43,7 @@ cloudphone-ultra/
 
 - **无 KVM 部署**：`deploy/docker-compose.yml` 使用 `privileged: true` + `androidboot.redroid_gpu_mode=guest`，不挂载 `/dev/kvm`。
 - **HWC2 快速路径**：顶层不透明全屏层走 NEON 转 I420；多图层走内部 RGBA 缓冲软件合成；仅转换脏矩形包围盒；不可快速合成的帧回退 `CLIENT`；`seq` 递增后通过 Unix datagram 唤醒 Agent。
-- **触控与按键注入**：浏览器 pointer 事件 → 6 字节小端二进制 DataChannel（`u8 type(0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y`）→ Agent 写入 `/dev/uinput`，支持 `CLOUDPHONE_ADB_TOUCH`（`0` 关闭、`1` 仅在 `uinput` 不可用时回退、`2` 始终双发；生产建议设 `1` 避免重复点击）。
+- **触控与按键注入**：浏览器 pointer 事件 → 6 字节小端二进制 DataChannel（`u8 type(0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y`）→ Agent 写入 `/dev/uinput`，支持 `CLOUDPHONE_ADB_TOUCH`（默认 `0` 关闭 ADB 注入以避免与 `uinput` 叠加产生二次触发；`1` 仅在 `uinput` 不可用时回退；`2` 始终双发）。
 - **宿主机 systemd Agent**：默认运行在宿主机，通过 `./data/redroid1:/data` 与容器共享 `hwc_fb.shm` 和 `hwc_notify.sock`。
 
 ---
@@ -119,7 +119,7 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 
 ## 2.1 音频下行（Audio HAL Tap + Opus WebRTC）
 
-- **包装层捕获**：`audio.primary.default.so` 委托原厂 `audio.primary.stock.so`（32/64 位），在 `wrapped_write` 中将 PCM 数据封装为 `ATAP` 数据报发送到 `/data/local/tmp/audio_pcm.sock`（宿主机映射为 `./data/redroid1/local/tmp/audio_pcm.sock`）。
+- **包装层捕获**：`audio.primary.default.so` 委托原厂 `audio.primary.stock.so`（32/64 位），在 `wrapped_write` 中将 PCM 数据封装为 `ATAP` 数据报发送到 `/data/local/tmp/audio_pcm.sock`（宿主机映射为 `./data/redroid1/local/tmp/audio_pcm.sock`）。`deploy/optimize_host.sh` 会自动写入并保留 `CLOUDPHONE_AUDIO_SOCK` 与 `CLOUDPHONE_ADB_TOUCH`（默认 `0`），避免二次部署时丢失。
 - **Opus 编码与健康检查**：`cloudphone_agent` 接收 `ATAP` PCM 并通过 `libopus` 编码发送到 WebRTC 音轨；`GET /healthz` 返回 `track_open` 与 `audio_frames_sent`。
 - **前端音量控制**：`deploy/index.html` 提供 **音量- / 音量+**（按键 `114` / `115`）、**静音/取消静音** 与 **本地音量** 滑块（`0–100%`）。
 
@@ -149,3 +149,4 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 
 - 日常检查：`ps -o pid,pcpu,rss,etime,cmd -C cloudphone_agent`、`docker stats --no-stream redroid1 coturn`。
 - `POST /offer` 已支持基于 `CLOUDPHONE_TURN_PASS`（`X-Turn-Password` 请求头）的密码校验（未匹配返回 `401`），但公网暴露 `8080` 仍建议结合防火墙白名单或前置反向代理/HTTPS。
+- 产物与发布：`scripts/deploy_all.sh` 会自动编译 `cloudphone_agent` 并从 GitHub Release `v0.1.0-artifacts` 补齐 `hwcomposer.redroid.so` 及 32/64 位音频 HAL 包装层/原厂库；若容器侧 `EventHub` 因权限无法打开 `/dev/input/event4`，可按需临时调整 `CLOUDPHONE_ADB_TOUCH`（`1` 或 `2`）排查。
