@@ -14,44 +14,61 @@ docker compose version >/dev/null 2>&1 || { echo "missing docker compose" >&2; e
 echo "== [2/6] 编译 cloudphone_agent =="
 bash "${ROOT}/scripts/build_agent.sh"
 
-echo "== [3/6] 检查/下载 hwcomposer.redroid.so =="
+echo "== [3/6] 检查/下载 hwcomposer.redroid.so 与音频 HAL 产物 =="
 mkdir -p "$(dirname "${HWC_ARTIFACT}")"
-if [ ! -s "${HWC_ARTIFACT}" ]; then
-  if [ "${RELEASE_TAG}" = "latest" ]; then
-    API_URL="https://api.github.com/repos/${GH_REPO}/releases/latest"
-  else
-    API_URL="https://api.github.com/repos/${GH_REPO}/releases/tags/${RELEASE_TAG}"
+resolve_tag() {
+  if [ -n "${TAG:-}" ]; then
+    printf '%s' "${TAG}"
+    return 0
   fi
-  TAG="$(curl -fsSL "${API_URL}" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')"
-  [ -n "${TAG}" ] || { echo "failed to resolve release tag from ${API_URL}" >&2; exit 1; }
-  curl -fsSL -o "${HWC_ARTIFACT}" "https://github.com/${GH_REPO}/releases/download/${TAG}/hwcomposer.redroid.so"
+  local api_url
+  if [ "${RELEASE_TAG}" = "latest" ]; then
+    api_url="https://api.github.com/repos/${GH_REPO}/releases/latest"
+  else
+    api_url="https://api.github.com/repos/${GH_REPO}/releases/tags/${RELEASE_TAG}"
+  fi
+  TAG="$(curl -fsSL "${api_url}" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')"
+  [ -n "${TAG}" ] || { echo "failed to resolve release tag from ${api_url}" >&2; return 1; }
+  printf '%s' "${TAG}"
+}
+
+if [ ! -s "${HWC_ARTIFACT}" ]; then
+  tag="$(resolve_tag)"
+  curl -fsSL -o "${HWC_ARTIFACT}" "https://github.com/${GH_REPO}/releases/download/${tag}/hwcomposer.redroid.so"
   chmod 644 "${HWC_ARTIFACT}"
 fi
 
 for asset in audio.primary.wrap64.so audio.primary.wrap32.so audio.primary.stock.so.64 audio.primary.stock.so.32; do
   dst="${ROOT}/deploy/artifacts/${asset}"
   if [ ! -s "${dst}" ]; then
-    if [ -z "${TAG:-}" ]; then
-      if [ "${RELEASE_TAG}" = "latest" ]; then
-        API_URL="https://api.github.com/repos/${GH_REPO}/releases/latest"
-      else
-        API_URL="https://api.github.com/repos/${GH_REPO}/releases/tags/${RELEASE_TAG}"
-      fi
-      TAG="$(curl -fsSL "${API_URL}" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*//')"
-    fi
-    curl -fsSL -o "${dst}" "https://github.com/${GH_REPO}/releases/download/${TAG}/${asset}" || true
+    tag="$(resolve_tag)"
+    curl -fsSL -o "${dst}" "https://github.com/${GH_REPO}/releases/download/${tag}/${asset}" || true
     [ -s "${dst}" ] && chmod 644 "${dst}"
   fi
 done
+
 if [ ! -s "${ROOT}/deploy/artifacts/audio.primary.wrap64.so" ] && [ -x "${ROOT}/scripts/build_audio_hal.sh" ]; then
   bash "${ROOT}/scripts/build_audio_hal.sh" || true
 fi
 
+if [ ! -s "${ROOT}/deploy/artifacts/audio.primary.redroid.so" ] && [ -s "${ROOT}/deploy/artifacts/audio.primary.wrap64.so" ]; then
+  cp "${ROOT}/deploy/artifacts/audio.primary.wrap64.so" "${ROOT}/deploy/artifacts/audio.primary.redroid.so"
+  chmod 644 "${ROOT}/deploy/artifacts/audio.primary.redroid.so"
+fi
+
+set_adb_touch_mode() {
+  local env_file="/etc/cloudphone/agent.env"
+  [ -f "${env_file}" ] || return 0
+  if grep -q "^CLOUDPHONE_ADB_TOUCH=" "${env_file}"; then
+    sed -i "s/^CLOUDPHONE_ADB_TOUCH=.*/CLOUDPHONE_ADB_TOUCH=1/" "${env_file}"
+  else
+    echo "CLOUDPHONE_ADB_TOUCH=1" >> "${env_file}"
+  fi
+}
+
 echo "== [4/6] 宿主机初始化与 systemd 安装 =="
 bash "${ROOT}/deploy/optimize_host.sh"
-if [ -f /etc/cloudphone/agent.env ]; then
-  grep -q "^CLOUDPHONE_ADB_TOUCH=" /etc/cloudphone/agent.env && sed -i "s/^CLOUDPHONE_ADB_TOUCH=.*/CLOUDPHONE_ADB_TOUCH=1/" /etc/cloudphone/agent.env || echo "CLOUDPHONE_ADB_TOUCH=1" >> /etc/cloudphone/agent.env
-fi
+set_adb_touch_mode
 
 echo "== [5/6] 构建并启动 redroid1 + coturn（无 KVM） =="
 (cd "${ROOT}/deploy" && docker compose up -d --build)
@@ -65,6 +82,8 @@ for _ in $(seq 1 40); do
 done
 echo "sys.boot_completed=${boot:-0}"
 bash "${ROOT}/deploy/optimize_host.sh"
+set_adb_touch_mode
+systemctl restart cloudphone-agent.service || true
 
 if command -v adb >/dev/null 2>&1; then
   adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
