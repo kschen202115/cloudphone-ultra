@@ -169,7 +169,7 @@ struct Config {
 
     std::string adb_serial = "127.0.0.1:5555";
     bool adb_touch_fallback = true;
-    bool adb_touch_always = true;
+    bool adb_touch_always = false;
 };
 
 static std::string EnvStr(const char* name, const std::string& def) {
@@ -201,7 +201,10 @@ static Config LoadConfig() {
     c.fps = std::min(60, std::max(5, EnvInt("CLOUDPHONE_FPS", c.fps)));
     c.bitrate_kbps = std::min(8000, std::max(300, EnvInt("CLOUDPHONE_BITRATE", c.bitrate_kbps)));
     c.adb_serial = EnvStr("CLOUDPHONE_ADB_SERIAL", c.adb_serial);
-    int adb_mode = EnvInt("CLOUDPHONE_ADB_TOUCH", 2);
+    int adb_mode = 1;
+    if (const char* v = getenv("CLOUDPHONE_ADB_TOUCH"); v && *v) {
+        adb_mode = atoi(v);
+    }
     c.adb_touch_fallback = (adb_mode != 0);
     c.adb_touch_always = (adb_mode >= 2);
     g_log_level = EnvInt("CLOUDPHONE_LOG_LEVEL", 1);
