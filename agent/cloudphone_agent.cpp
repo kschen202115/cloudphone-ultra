@@ -1136,9 +1136,8 @@ private:
         }
         return false;
     }
-};
 
-struct OfferVideo {
+    struct OfferVideo {
 
     static std::string ToLowerStr(std::string s) {
         for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
