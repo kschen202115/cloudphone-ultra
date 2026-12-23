@@ -52,7 +52,7 @@ KERNEL=="binder", MODE="0666"
 KERNEL=="hwbinder", MODE="0666"
 KERNEL=="vndbinder", MODE="0666"
 KERNEL=="uinput", MODE="0666"
-KERNEL=="event*", ATTRS{name}=="redroid-virtual-touch", MODE="0666"
+KERNEL=="event*", ATTRS{name}=="redroid-virtual-touch", MODE="0666", GROUP="1004"
 EOF
 if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules 2>/dev/null || true
