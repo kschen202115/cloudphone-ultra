@@ -42,7 +42,7 @@ cloudphone-ultra/
 ## 2. 核心设计说明
 
 - **无 KVM 部署**：`deploy/docker-compose.yml` 使用 `privileged: true` + `androidboot.redroid_gpu_mode=guest`，不挂载 `/dev/kvm`。
-- **HWC2 快速路径**：顶层不透明全屏层走 NEON 转 I420；多图层走内部 RGBA 缓冲软件合成；仅转换脏矩形包围盒；不可快速合成的帧回退 `CLIENT`；`seq` 递增后通过 Unix datagram 唤醒 Agent。
+- **HWC2 软件合成路径**：`validateDisplay` 逐层检查是否能由 CPU 合成器精确绘制——支持 RGBA/RGBX 缓冲的 8 种翻转/旋转 transform、任意缩放（双线性）、plane alpha、`NONE`/`PREMULTIPLIED`/`COVERAGE` 混合以及 `SOLID_COLOR` 纯色层；全部层可合成时统一走 `DEVICE`（纯色层保持 `SOLID_COLOR`），`presentDisplay` 只重绘 damage 包围盒（向外对齐到偶数像素），跳过被不透明层完全遮挡的区域，顶层不透明全屏层直接 NEON 转 I420，其余在内部 RGBA 缓冲中按 z 序软件合成后转 I420；仅当存在无法精确合成的层（子矩形 source crop、非 RGBA/大小不匹配的 gralloc buffer、`SIDEBAND` 等）时整帧回退 `CLIENT`（SwiftShader），并将首个失败图层与原因限频写入 logcat 与 `dumpsys` 诊断（`fallback_reasons`/`last_fallback`）。`seq` 递增后通过 Unix datagram 唤醒 Agent。
 - **触控与按键注入**：浏览器 pointer 事件 → 6 字节小端二进制 DataChannel（`u8 type(0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y`）→ Agent 写入 `/dev/uinput`，支持 `CLOUDPHONE_ADB_TOUCH`（默认 `0` 关闭 ADB 注入以避免与 `uinput` 叠加产生二次触发；`1` 仅在 `uinput` 不可用时回退；`2` 始终双发）。
 - **宿主机 systemd Agent**：默认运行在宿主机，通过 `./data/redroid1:/data` 与容器共享 `hwc_fb.shm` 和 `hwc_notify.sock`。
 
@@ -151,5 +151,6 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 ## 5. 性能与安全提示
 
 - 日常检查：`ps -o pid,pcpu,rss,etime,cmd -C cloudphone_agent`、`docker stats --no-stream redroid1 coturn`。
+- HWC 诊断：`adb -s 127.0.0.1:5555 shell dumpsys SurfaceFlinger | grep -A12 "Redroid Ultra HWC"` 可查看 `frames`（device/client/full/dirty）、`features`（solid/scaled/transformed/blended）、`last_fallback` 与 `fallback_reasons`；若 `client` 持续增长，按 `fallback_reasons` 定位无法由 CPU 合成器精确绘制的图层。
 - `POST /offer` 已支持基于 `CLOUDPHONE_TURN_PASS`（`X-Turn-Password` 请求头）的密码校验（未匹配返回 `401`），但公网暴露 `8080` 仍建议结合防火墙白名单或前置反向代理/HTTPS。
 - 产物与发布：`scripts/deploy_all.sh` 会自动编译 `cloudphone_agent` 并从 GitHub Release `v0.1.0-artifacts` 补齐 `hwcomposer.redroid.so` 及 32/64 位音频 HAL 包装层/原厂库；若容器侧 `EventHub` 因权限无法打开 `/dev/input/event4`，可按需临时调整 `CLOUDPHONE_ADB_TOUCH`（`1` 或 `2`）排查。

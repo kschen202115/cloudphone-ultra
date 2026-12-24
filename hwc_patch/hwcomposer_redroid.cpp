@@ -9,16 +9,22 @@
 // Composition strategy (correctness first, zero GPU):
 //   * validateDisplay() checks whether EVERY layer can be composited exactly
 //     by our CPU compositor:
-//        - buffer present, RGBA8888/RGBX_8888-compatible gralloc.redroid handle
-//        - no transform, no scaling, source crop == full buffer, alpha == 1
-//        - blend mode NONE (opaque) or PREMULTIPLIED
-//        - client never requested CLIENT composition for the layer
-//     If yes  -> every layer is validated as DEVICE and presentDisplay()
-//                composites them in software (NEON opaque copy / premultiplied
-//                blend) and converts the dirty region to I420 in shared memory.
+//        - buffer layers: RGBA8888/RGBX_8888 gralloc.redroid handle whose
+//          encoded width/height match its allocation size (full-buffer source
+//          crop), any of the 8 flip/rotate transforms, arbitrary scaling to the
+//          display frame, plane alpha, and blend modes NONE / PREMULTIPLIED /
+//          COVERAGE
+//        - solid-color layers (setLayerColor), drawn directly
+//     If yes  -> every layer is validated as DEVICE (solid-color layers stay
+//                SOLID_COLOR).  presentDisplay() composites only the dirty
+//                damage bounding box in software, skips regions hidden by
+//                opaque layers, converts it to I420 in shared memory and
+//                publishes it.
 //     If not  -> every layer is validated as CLIENT; SurfaceFlinger renders
-//                them into the client target and presentDisplay() converts the
-//                client target buffer directly (no extra copy).
+//                them into the client target (SwiftShader GL) and
+//                presentDisplay() converts the client target buffer directly.
+//                The first failing layer and the reason are logged (throttled)
+//                and counted in dumpsys.
 //   * In both paths only the damage bounding box is converted to I420 and the
 //     native agent is woken with one byte on a Unix datagram socket.
 //
@@ -134,18 +140,72 @@ struct Layer {
     int32_t blend_mode = HWC2_BLEND_MODE_NONE;
     int32_t transform = kTransformNone;
     hwc_color_t color = {0, 0, 0, 0};
+    bool has_color = false;
 
     // State fingerprint used to detect geometry changes between presents.
     uint64_t fingerprint = 0;
     bool state_dirty = true;
 };
 
-struct FastPathInfo {
-    int crop_w = 0, crop_h = 0;
-    int stride_px = 0;  // buffer stride in pixels
-    int dst_x = 0, dst_y = 0, dst_w = 0, dst_h = 0;
-    int32_t blend = HWC2_BLEND_MODE_NONE;
+struct Rect {
+    int l = 0, t = 0, r = 0, b = 0;
+};
+
+inline bool rectEmpty(const Rect& x) { return x.r <= x.l || x.b <= x.t; }
+
+inline Rect rectIntersect(const Rect& a, const Rect& b) {
+    Rect out{std::max(a.l, b.l), std::max(a.t, b.t), std::min(a.r, b.r), std::min(a.b, b.b)};
+    if (rectEmpty(out)) out = {0, 0, 0, 0};
+    return out;
+}
+
+inline std::vector<Rect> rectIntersectRegion(const std::vector<Rect>& region, const Rect& clip) {
+    std::vector<Rect> out;
+    for (const Rect& r : region) {
+        Rect x = rectIntersect(r, clip);
+        if (!rectEmpty(x)) out.push_back(x);
+    }
+    return out;
+}
+
+inline std::vector<Rect> rectSubtract(const std::vector<Rect>& region, const Rect& cover) {
+    std::vector<Rect> out;
+    for (const Rect& r : region) {
+        Rect in = rectIntersect(r, cover);
+        if (rectEmpty(in)) {
+            out.push_back(r);
+            continue;
+        }
+        if (r.l < in.l) out.push_back({r.l, r.t, in.l, r.b});
+        if (in.r < r.r) out.push_back({in.r, r.t, r.r, r.b});
+        if (r.t < in.t) out.push_back({in.l, r.t, in.r, in.t});
+        if (in.b < r.b) out.push_back({in.l, in.b, in.r, r.b});
+    }
+    return out;
+}
+
+// Everything the software compositor needs to draw one layer.  A plan is
+// either a solid-color layer (no buffer) or a full-buffer RGBA layer that can
+// be scaled, cropped-by-frame, rotated/flipped and alpha-blended in software.
+struct LayerPlan {
+    bool valid = false;
+    bool solid = false;
+    bool opaque = false;     // covers its whole frame without blending
+    bool invisible = false;  // alpha == 0, nothing to draw
+    bool direct = false;     // 1:1, un-transformed source -> fast row path
+    bool unit_scale = false; // 1:1 after flip/rotation -> exact nearest mapping
+
+    int frame_l = 0, frame_t = 0, frame_w = 0, frame_h = 0;
+
     HandleInfo handle;
+    int buf_w = 0, buf_h = 0, stride_px = 0;
+    int32_t transform = kTransformNone;
+    int32_t blend = HWC2_BLEND_MODE_NONE;
+    int pa255 = 255;  // plane alpha quantised to 0..255
+
+    // Solid color (color.rgb is blended with alpha = color.a * plane_alpha).
+    uint8_t cr = 0, cg = 0, cb = 0, ca = 255;
+    int solid_alpha = 255;
 };
 
 struct Display {
@@ -165,6 +225,7 @@ struct Display {
     bool validated = false;
     bool all_device = false;
     bool state_changed = true;
+    bool force_full_frame = true;  // sticky: layer added/removed since last present
     std::vector<std::pair<hwc2_layer_t, int32_t>> changed_types;
     std::vector<std::pair<hwc2_layer_t, int32_t>> frame_types;  // (layer, validated type)
 
@@ -172,6 +233,12 @@ struct Display {
     buffer_handle_t client_target = nullptr;
     int32_t client_fence = -1;
     std::vector<hwc_rect_t> client_damage;
+
+    // Client-fallback diagnostics (throttled logging + dumpsys).
+    std::string fallback_reason;  // last failure, e.g. "layer 7: no buffer"
+    uint64_t fallback_log_ms = 0;
+    uint64_t validate_log_ms = 0;
+    int last_logged_mode = -1;  // 0 = CLIENT, 1 = DEVICE
 };
 
 struct HwcDevice {
@@ -200,6 +267,11 @@ struct HwcDevice {
     uint64_t frames_full_convert = 0;
     uint64_t frames_dirty_convert = 0;
     uint64_t seq_published = 0;
+    uint64_t frames_solid = 0;
+    uint64_t frames_scaled = 0;
+    uint64_t frames_transformed = 0;
+    uint64_t frames_blended = 0;
+    std::map<std::string, uint64_t> fallback_counts;  // failed layer plans by reason
 };
 
 HwcDevice* toDevice(hwc2_device_t* d) {
@@ -220,10 +292,6 @@ Layer* findLayer(HwcDevice* dev, hwc2_display_t display, hwc2_layer_t layer) {
 // ---------------------------------------------------------------------------
 // Pixel helpers
 // ---------------------------------------------------------------------------
-
-inline void copyOpaqueRow(uint8_t* dst, const uint8_t* src, int w) {
-    std::memcpy(dst, src, static_cast<size_t>(w) * 4);
-}
 
 inline void blendPremulRowScalar(uint8_t* dst, const uint8_t* src, int w) {
     for (int x = 0; x < w; ++x) {
@@ -276,164 +344,692 @@ void waitAndCloseFence(int32_t fd, int timeout_ms = 100) {
 }
 
 // ---------------------------------------------------------------------------
-// Fast-path classification (must stay in sync with validateDisplay)
+// Layer planning / software compositor helpers
 // ---------------------------------------------------------------------------
 
-bool makeFastPathInfo(const Layer& l, int disp_w, int disp_h, FastPathInfo* out) {
-    if (!l.buffer) return false;
-    if (l.transform != kTransformNone) return false;
-    if (!(l.blend_mode == HWC2_BLEND_MODE_NONE || l.blend_mode == HWC2_BLEND_MODE_PREMULTIPLIED))
-        return false;
-    if (!(l.plane_alpha >= 0.999f)) return false;
+inline bool integralFloat(float v) {
+    return std::isfinite(v) && std::fabs(v - std::round(v)) < 1e-3f;
+}
 
-    const int fl = l.display_frame.left;
-    const int ft = l.display_frame.top;
-    const int fr = l.display_frame.right;
-    const int fb = l.display_frame.bottom;
-    if (fr <= fl || fb <= ft) return false;
-    if (fl < 0 || ft < 0 || fr > disp_w || fb > disp_h) return false;
+inline uint64_t nowMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+
+// Normalised source coordinates (u,v) -> normalised output frame coordinates
+// (U,V) for the HWC transform bitmask (FLIP_H=1, FLIP_V=2, ROT_90=4).  With
+// ROT_90 the output frame's width and height are swapped.  Matches
+// android::ui::Transform::set(flags, w, h).
+inline void forwardTransform(int32_t t, float u, float v, float* U, float* V) {
+    switch (t & 7) {
+        case 0: *U = u; *V = v; break;
+        case 1: *U = 1.0f - u; *V = v; break;
+        case 2: *U = u; *V = 1.0f - v; break;
+        case 3: *U = 1.0f - u; *V = 1.0f - v; break;
+        case 4: *U = 1.0f - v; *V = u; break;
+        case 5: *U = 1.0f - v; *V = 1.0f - u; break;
+        case 6: *U = v; *V = u; break;
+        default: *U = v; *V = 1.0f - u; break;
+    }
+}
+
+// Inverse mapping for one destination row: (U, V) -> (u, v), where U advances
+// by dU per destination pixel.
+inline void inverseRowStart(int32_t t, float U, float V, float dU, float* u, float* v,
+                            float* du, float* dv) {
+    switch (t & 7) {
+        case 0: *u = U; *v = V; *du = dU; *dv = 0.0f; break;
+        case 1: *u = 1.0f - U; *v = V; *du = -dU; *dv = 0.0f; break;
+        case 2: *u = U; *v = 1.0f - V; *du = dU; *dv = 0.0f; break;
+        case 3: *u = 1.0f - U; *v = 1.0f - V; *du = -dU; *dv = 0.0f; break;
+        case 4: *u = V; *v = 1.0f - U; *du = 0.0f; *dv = -dU; break;
+        case 5: *u = 1.0f - V; *v = 1.0f - U; *du = 0.0f; *dv = -dU; break;
+        case 6: *u = V; *v = U; *du = 0.0f; *dv = dU; break;
+        default: *u = 1.0f - V; *v = U; *du = 0.0f; *dv = dU; break;
+    }
+}
+
+// Build a render plan.  Returns false with a human-readable (constant) reason
+// when the layer must fall back to SurfaceFlinger (software GL / SwiftShader)
+// composition.  `want_solid` is true only for HWC2_COMPOSITION_SOLID_COLOR.
+bool makeLayerPlan(const Layer& l, bool want_solid, int disp_w, int disp_h, LayerPlan* out,
+                   const char** reason) {
+    *out = LayerPlan();
+    if (reason) *reason = "unknown";
+    (void)disp_w;
+    (void)disp_h;
+
+    if (!std::isfinite(l.plane_alpha)) {
+        if (reason) *reason = "non-finite plane alpha";
+        return false;
+    }
+    const float pa = std::max(0.0f, std::min(1.0f, l.plane_alpha));
+    out->pa255 = static_cast<int>(std::lround(pa * 255.0f));
+    if (l.blend_mode != HWC2_BLEND_MODE_NONE && l.blend_mode != HWC2_BLEND_MODE_PREMULTIPLIED &&
+        l.blend_mode != HWC2_BLEND_MODE_COVERAGE) {
+        if (reason) *reason = "unsupported blend mode";
+        return false;
+    }
+    out->blend = l.blend_mode;
+
+    const int64_t fl = l.display_frame.left;
+    const int64_t ft = l.display_frame.top;
+    const int64_t fr = l.display_frame.right;
+    const int64_t fb = l.display_frame.bottom;
+    const int64_t fw = fr - fl;
+    const int64_t fh = fb - ft;
+    constexpr int64_t kCoordLimit = 1 << 20;
+    if (fw <= 0 || fh <= 0) {
+        if (reason) *reason = "empty display frame";
+        return false;
+    }
+    if (fl < -kCoordLimit || ft < -kCoordLimit || fr > kCoordLimit || fb > kCoordLimit ||
+        fw > kCoordLimit || fh > kCoordLimit) {
+        if (reason) *reason = "display frame out of range";
+        return false;
+    }
+    out->frame_l = static_cast<int>(fl);
+    out->frame_t = static_cast<int>(ft);
+    out->frame_w = static_cast<int>(fw);
+    out->frame_h = static_cast<int>(fh);
+
+    // A layer whose plane alpha is 0 is invisible (SurfaceFlinger uses this
+    // for skipped layers), even when blend mode is NONE.
+    if (out->pa255 <= 0) {
+        out->invisible = true;
+    }
+
+    if (want_solid) {
+        out->solid = true;
+        out->valid = true;
+        out->cr = l.color.r;
+        out->cg = l.color.g;
+        out->cb = l.color.b;
+        out->ca = l.color.a;
+        if (l.blend_mode == HWC2_BLEND_MODE_NONE) {
+            out->solid_alpha = out->invisible ? 0 : 255;
+        } else {
+            out->solid_alpha = (static_cast<int>(l.color.a) * out->pa255 + 127) / 255;
+            out->ca = static_cast<uint8_t>(out->solid_alpha);
+        }
+        out->invisible = (out->solid_alpha <= 0);
+        out->opaque = (out->solid_alpha >= 255);
+        return true;
+    }
+
+    if (!l.buffer) {
+        if (reason) *reason = "no buffer";
+        return false;
+    }
+    if (l.transform < 0 || l.transform > 7) {
+        if (reason) *reason = "unsupported transform";
+        return false;
+    }
+    out->transform = l.transform;
 
     const float cl = l.source_crop.left;
     const float ct = l.source_crop.top;
     const float cr = l.source_crop.right;
     const float cb = l.source_crop.bottom;
-    if (!(cr > cl) || !(cb > ct)) return false;
-    auto integral = [](float v) { return std::fabs(v - std::round(v)) < 1e-3f; };
-    if (!integral(cl) || !integral(ct) || !integral(cr) || !integral(cb)) return false;
-    // gralloc.redroid does not expose width/height/stride in its handle, so we
-    // only accept layers whose crop starts at (0,0) and covers the full buffer.
-    // The allocation size check below proves the buffer dimensions and 4bpp.
-    if (std::lround(cl) != 0 || std::lround(ct) != 0) return false;
+    if (!std::isfinite(cl) || !std::isfinite(ct) || !std::isfinite(cr) || !std::isfinite(cb) ||
+        !(cr > cl) || !(cb > ct)) {
+        if (reason) *reason = "invalid source crop";
+        return false;
+    }
+    if (!integralFloat(cl) || !integralFloat(ct) || !integralFloat(cr) || !integralFloat(cb)) {
+        if (reason) *reason = "fractional source crop";
+        return false;
+    }
+    // gralloc.redroid does not expose width/height/stride in its handle, so
+    // only full-buffer crops starting at (0,0) can be validated safely.
+    if (std::lround(cl) != 0 || std::lround(ct) != 0) {
+        if (reason) *reason = "sub-rect source crop";
+        return false;
+    }
     const int cw = static_cast<int>(std::lround(cr));
     const int ch = static_cast<int>(std::lround(cb));
-    if (cw <= 0 || ch <= 0) return false;
-    // 1:1 only (no scaling); transforms were rejected above.
-    if (cw != fr - fl || ch != fb - ft) return false;
+    if (cw <= 0 || ch <= 0) {
+        if (reason) *reason = "empty source crop";
+        return false;
+    }
+    if (cw > (1 << 20) || ch > (1 << 20)) {
+        if (reason) *reason = "oversized source buffer";
+        return false;
+    }
 
     HandleInfo hi;
-    if (!getHandleInfo(l.buffer, &hi)) return false;
+    if (!getHandleInfo(l.buffer, &hi)) {
+        if (reason) *reason = "unrecognised gralloc handle";
+        return false;
+    }
+    // gralloc.redroid allocation: stride = align(w, 2), height padded to even,
+    // size = roundPage(align(h, 2) * stride * 4 + 4).  Matching the exact
+    // allocation size proves both dimensions and a 4bpp RGBA/RGBX format.
     const int stride_px = (cw + 1) & ~1;
-    const uint64_t raw =
-        static_cast<uint64_t>((ch + 1) & ~1) * static_cast<uint64_t>(stride_px) * 4ull + 4ull;
+    const uint64_t pixel_bytes =
+        static_cast<uint64_t>((ch + 1) & ~1) * static_cast<uint64_t>(stride_px) * 4ull;
+    const uint64_t raw = pixel_bytes + 4ull;
     const uint64_t rounded = (raw + 4095ull) & ~4095ull;
-    if (static_cast<uint64_t>(hi.size) != rounded) return false;
+    if (rounded != static_cast<uint64_t>(hi.size)) {
+        if (reason) *reason = "non-RGBA buffer or size mismatch";
+        return false;
+    }
+    if (static_cast<uint64_t>(hi.offset) + pixel_bytes > static_cast<uint64_t>(hi.size)) {
+        if (reason) *reason = "buffer offset out of range";
+        return false;
+    }
 
-    out->crop_w = cw;
-    out->crop_h = ch;
-    out->stride_px = stride_px;
-    out->dst_x = fl;
-    out->dst_y = ft;
-    out->dst_w = cw;
-    out->dst_h = ch;
-    out->blend = l.blend_mode;
+    out->valid = true;
     out->handle = hi;
+    out->buf_w = cw;
+    out->buf_h = ch;
+    out->stride_px = stride_px;
+    // blend NONE ignores per-pixel alpha and plane alpha (SurfaceFlinger only
+    // sets sub-1 plane alpha with PREMULTIPLIED/COVERAGE; alpha 0 is skipped).
+    out->opaque = (l.blend_mode == HWC2_BLEND_MODE_NONE) && !out->invisible;
+    out->direct = (l.transform == kTransformNone && cw == out->frame_w && ch == out->frame_h);
+    const bool rot90 = (l.transform & 4) != 0;
+    const int scaled_w = rot90 ? ch : cw;
+    const int scaled_h = rot90 ? cw : ch;
+    out->unit_scale = (scaled_w == out->frame_w && scaled_h == out->frame_h);
     return true;
 }
 
+// Geometry/content-property fingerprint used to detect changes that require a
+// full-frame recomposition.  Buffer handles are deliberately excluded: a new
+// buffer with the same geometry is normal per-frame content update and is
+// driven by surface damage instead.
 uint64_t layerFingerprint(const Layer& l) {
     uint64_t h = 1469598103934665603ull;
     auto mix = [&h](uint64_t v) {
         h ^= v;
         h *= 1099511628211ull;
     };
+    auto mixFloat = [&mix](float v, float scale) {
+        int64_t q = 0;
+        if (!std::isfinite(v)) {
+            q = 0x5a5a5a5aLL;
+        } else {
+            const float c = std::max(-1000000.0f, std::min(1000000.0f, v));
+            q = static_cast<int64_t>(std::llround(static_cast<double>(c) * scale));
+        }
+        mix(static_cast<uint64_t>(q));
+    };
     mix(l.z);
-    mix(l.composition);
-    mix(reinterpret_cast<uintptr_t>(l.buffer));
+    mix(l.blend_mode);
+    mix(l.transform);
+    mix(l.color.r);
+    mix(l.color.g);
+    mix(l.color.b);
+    mix(l.color.a);
     mix(static_cast<uint32_t>(l.display_frame.left));
     mix(static_cast<uint32_t>(l.display_frame.top));
     mix(static_cast<uint32_t>(l.display_frame.right));
     mix(static_cast<uint32_t>(l.display_frame.bottom));
-    mix(static_cast<uint32_t>(std::lround(l.source_crop.left * 8)));
-    mix(static_cast<uint32_t>(std::lround(l.source_crop.top * 8)));
-    mix(static_cast<uint32_t>(std::lround(l.source_crop.right * 8)));
-    mix(static_cast<uint32_t>(std::lround(l.source_crop.bottom * 8)));
-    mix(static_cast<uint32_t>(std::lround(l.plane_alpha * 1000)));
-    mix(static_cast<uint32_t>(l.blend_mode));
-    mix(static_cast<uint32_t>(l.transform));
+    mixFloat(l.source_crop.left, 8.0f);
+    mixFloat(l.source_crop.top, 8.0f);
+    mixFloat(l.source_crop.right, 8.0f);
+    mixFloat(l.source_crop.bottom, 8.0f);
+    mixFloat(l.plane_alpha, 1000.0f);
     return h;
 }
 
-// Composite one DEVICE layer into comp_buf (which is W*H RGBA, opaque).
-bool compositeLayer(const Layer& l, const FastPathInfo& info, uint8_t* comp, int disp_w, int disp_h) {
-    (void)disp_w;
-    (void)disp_h;
-    void* map = ::mmap(nullptr, static_cast<size_t>(info.handle.size), PROT_READ, MAP_SHARED,
-                       info.handle.fd, 0);
-    if (map == MAP_FAILED) return false;
-    const uint8_t* base = static_cast<const uint8_t*>(map) + info.handle.offset;
-    const int src_stride_bytes = info.stride_px * 4;
-    const int dst_stride_bytes = static_cast<int>(disp_w) * 4;
-    const int rows = info.crop_h;
-    const int cols = info.crop_w;
-    for (int y = 0; y < rows; ++y) {
-        const uint8_t* srow = base + static_cast<size_t>(y) * src_stride_bytes;
-        uint8_t* drow = comp + static_cast<size_t>(info.dst_y + y) * dst_stride_bytes +
-                        static_cast<size_t>(info.dst_x) * 4;
-        if (info.blend == HWC2_BLEND_MODE_PREMULTIPLIED) {
-            blendPremulRow(drow, srow, cols);
+// ---------------------------------------------------------------------------
+// Pixel blending / drawing
+// ---------------------------------------------------------------------------
+
+inline void blendPixel(uint8_t* d, int sr, int sg, int sb, int sa, int32_t blend, int pa) {
+    if (blend == HWC2_BLEND_MODE_NONE) {
+        d[0] = hwcfast::clamp_u8(sr);
+        d[1] = hwcfast::clamp_u8(sg);
+        d[2] = hwcfast::clamp_u8(sb);
+        d[3] = 255;
+        return;
+    }
+    if (pa <= 0) return;
+    const int aeff = (sa * pa + 127) / 255;
+    if (aeff <= 0) return;
+    const int inv = 255 - aeff;
+    if (blend == HWC2_BLEND_MODE_PREMULTIPLIED) {
+        // Source is already premultiplied by its per-pixel alpha.
+        d[0] = hwcfast::clamp_u8((sr * pa + d[0] * inv + 127) / 255);
+        d[1] = hwcfast::clamp_u8((sg * pa + d[1] * inv + 127) / 255);
+        d[2] = hwcfast::clamp_u8((sb * pa + d[2] * inv + 127) / 255);
+    } else {
+        // COVERAGE: source colour is straight (not premultiplied).
+        d[0] = hwcfast::clamp_u8((sr * aeff + d[0] * inv + 127) / 255);
+        d[1] = hwcfast::clamp_u8((sg * aeff + d[1] * inv + 127) / 255);
+        d[2] = hwcfast::clamp_u8((sb * aeff + d[2] * inv + 127) / 255);
+    }
+    d[3] = 255;
+}
+
+inline void blendPremulRowPlane(uint8_t* dst, const uint8_t* src, int w, int pa) {
+    if (pa >= 255) {
+        blendPremulRow(dst, src, w);
+        return;
+    }
+    if (pa <= 0) return;
+    for (int x = 0; x < w; ++x) {
+        const uint8_t* s = src + static_cast<size_t>(x) * 4;
+        uint8_t* d = dst + static_cast<size_t>(x) * 4;
+        blendPixel(d, s[0], s[1], s[2], s[3], HWC2_BLEND_MODE_PREMULTIPLIED, pa);
+    }
+}
+
+inline void blendCoverageRow(uint8_t* dst, const uint8_t* src, int w, int pa) {
+    if (pa <= 0) return;
+    for (int x = 0; x < w; ++x) {
+        const uint8_t* s = src + static_cast<size_t>(x) * 4;
+        uint8_t* d = dst + static_cast<size_t>(x) * 4;
+        blendPixel(d, s[0], s[1], s[2], s[3], HWC2_BLEND_MODE_COVERAGE, pa);
+    }
+}
+
+inline void sampleBilinear(const uint8_t* base, int stride_bytes, int bw, int bh, float sx,
+                           float sy, uint8_t out[4]) {
+    const float max_x = static_cast<float>(bw - 1);
+    const float max_y = static_cast<float>(bh - 1);
+    if (sx < 0.0f) sx = 0.0f; else if (sx > max_x) sx = max_x;
+    if (sy < 0.0f) sy = 0.0f; else if (sy > max_y) sy = max_y;
+    const int x0 = static_cast<int>(sx);
+    const int y0 = static_cast<int>(sy);
+    const int x1 = (x0 + 1 < bw) ? x0 + 1 : x0;
+    const int y1 = (y0 + 1 < bh) ? y0 + 1 : y0;
+    int fx = static_cast<int>((sx - static_cast<float>(x0)) * 256.0f + 0.5f);
+    int fy = static_cast<int>((sy - static_cast<float>(y0)) * 256.0f + 0.5f);
+    if (fx > 256) fx = 256;
+    if (fy > 256) fy = 256;
+    const int ifx = 256 - fx, ify = 256 - fy;
+    const int w00 = ifx * ify, w01 = fx * ify, w10 = ifx * fy, w11 = fx * fy;
+    const uint8_t* p00 =
+        base + static_cast<size_t>(y0) * stride_bytes + static_cast<size_t>(x0) * 4;
+    const uint8_t* p01 =
+        base + static_cast<size_t>(y0) * stride_bytes + static_cast<size_t>(x1) * 4;
+    const uint8_t* p10 =
+        base + static_cast<size_t>(y1) * stride_bytes + static_cast<size_t>(x0) * 4;
+    const uint8_t* p11 =
+        base + static_cast<size_t>(y1) * stride_bytes + static_cast<size_t>(x1) * 4;
+    for (int c = 0; c < 4; ++c) {
+        const int v = p00[c] * w00 + p01[c] * w01 + p10[c] * w10 + p11[c] * w11;
+        out[c] = static_cast<uint8_t>((v + 32768) >> 16);
+    }
+}
+
+// Draw one buffer layer into `comp` for a screen-space clip rectangle that is
+// already inside the display, the layer frame (clipped) and the damage box.
+bool drawBufferRegion(const LayerPlan& p, const uint8_t* base, uint8_t* comp, int disp_w,
+                      const Rect& clip) {
+    const int width = clip.r - clip.l;
+    const int rows = clip.b - clip.t;
+    if (width <= 0 || rows <= 0) return true;
+    const int stride_bytes = p.stride_px * 4;
+    uint8_t* dst0 =
+        comp + static_cast<size_t>(clip.t) * disp_w * 4 + static_cast<size_t>(clip.l) * 4;
+
+    if (p.direct) {
+        const int sx0 = clip.l - p.frame_l;
+        const int sy0 = clip.t - p.frame_t;
+        if (sx0 < 0 || sy0 < 0 || sx0 + width > p.buf_w || sy0 + rows > p.buf_h) return false;
+        const uint8_t* src =
+            base + static_cast<size_t>(sy0) * stride_bytes + static_cast<size_t>(sx0) * 4;
+        uint8_t* dst = dst0;
+        for (int y = 0; y < rows; ++y) {
+            if (p.blend == HWC2_BLEND_MODE_NONE) {
+                std::memcpy(dst, src, static_cast<size_t>(width) * 4);
+            } else if (p.blend == HWC2_BLEND_MODE_PREMULTIPLIED) {
+                blendPremulRowPlane(dst, src, width, p.pa255);
+            } else {
+                blendCoverageRow(dst, src, width, p.pa255);
+            }
+            dst += static_cast<size_t>(disp_w) * 4;
+            src += stride_bytes;
+        }
+        return true;
+    }
+
+    const float dU = 1.0f / static_cast<float>(p.frame_w);
+    if (p.unit_scale) {
+        // Exact 1:1 flip/rotation: every destination pixel maps onto a whole
+        // source pixel, so nearest sampling is exact and much cheaper.
+        for (int y = clip.t; y < clip.b; ++y) {
+            const float V =
+                (static_cast<float>(y - p.frame_t) + 0.5f) / static_cast<float>(p.frame_h);
+            const float U0 =
+                (static_cast<float>(clip.l - p.frame_l) + 0.5f) / static_cast<float>(p.frame_w);
+            float u, v, du, dv;
+            inverseRowStart(p.transform, U0, V, dU, &u, &v, &du, &dv);
+            float sx = u * static_cast<float>(p.buf_w);
+            float sy = v * static_cast<float>(p.buf_h);
+            const float dsx = du * static_cast<float>(p.buf_w);
+            const float dsy = dv * static_cast<float>(p.buf_h);
+            uint8_t* drow = comp + static_cast<size_t>(y) * disp_w * 4 +
+                           static_cast<size_t>(clip.l) * 4;
+            for (int x = 0; x < width; ++x) {
+                int ix = static_cast<int>(std::floor(sx));
+                int iy = static_cast<int>(std::floor(sy));
+                if (ix < 0) ix = 0; else if (ix >= p.buf_w) ix = p.buf_w - 1;
+                if (iy < 0) iy = 0; else if (iy >= p.buf_h) iy = p.buf_h - 1;
+                const uint8_t* s =
+                    base + static_cast<size_t>(iy) * stride_bytes + static_cast<size_t>(ix) * 4;
+                blendPixel(drow, s[0], s[1], s[2], s[3], p.blend, p.pa255);
+                drow += 4;
+                sx += dsx;
+                sy += dsy;
+            }
+        }
+        return true;
+    }
+
+    // Scaled / bilinear path.
+    for (int y = clip.t; y < clip.b; ++y) {
+        const float V = (static_cast<float>(y - p.frame_t) + 0.5f) / static_cast<float>(p.frame_h);
+        const float U0 =
+            (static_cast<float>(clip.l - p.frame_l) + 0.5f) / static_cast<float>(p.frame_w);
+        float u, v, du, dv;
+        inverseRowStart(p.transform, U0, V, dU, &u, &v, &du, &dv);
+        float sx = u * static_cast<float>(p.buf_w) - 0.5f;
+        float sy = v * static_cast<float>(p.buf_h) - 0.5f;
+        const float dsx = du * static_cast<float>(p.buf_w);
+        const float dsy = dv * static_cast<float>(p.buf_h);
+        uint8_t* drow =
+            comp + static_cast<size_t>(y) * disp_w * 4 + static_cast<size_t>(clip.l) * 4;
+        for (int x = 0; x < width; ++x) {
+            uint8_t s[4];
+            sampleBilinear(base, stride_bytes, p.buf_w, p.buf_h, sx, sy, s);
+            blendPixel(drow, s[0], s[1], s[2], s[3], p.blend, p.pa255);
+            drow += 4;
+            sx += dsx;
+            sy += dsy;
+        }
+    }
+    return true;
+}
+
+void drawSolidRegion(const LayerPlan& p, uint8_t* comp, int disp_w, const Rect& clip) {
+    const int width = clip.r - clip.l;
+    if (width <= 0 || clip.b <= clip.t || p.solid_alpha <= 0) return;
+    if (p.opaque || p.solid_alpha >= 255) {
+        // Little-endian RGBA packed word (matches the 0xFF000000 black fill).
+        const uint32_t val = static_cast<uint32_t>(p.cr) | (static_cast<uint32_t>(p.cg) << 8) |
+                             (static_cast<uint32_t>(p.cb) << 16) | 0xFF000000u;
+        for (int y = clip.t; y < clip.b; ++y) {
+            uint32_t* row =
+                reinterpret_cast<uint32_t*>(comp + static_cast<size_t>(y) * disp_w * 4);
+            std::fill(row + clip.l, row + clip.r, val);
+        }
+        return;
+    }
+    const int a = p.solid_alpha, inv = 255 - a;
+    for (int y = clip.t; y < clip.b; ++y) {
+        uint8_t* d = comp + static_cast<size_t>(y) * disp_w * 4 + static_cast<size_t>(clip.l) * 4;
+        for (int x = 0; x < width; ++x) {
+            d[0] = hwcfast::clamp_u8((p.cr * a + d[0] * inv + 127) / 255);
+            d[1] = hwcfast::clamp_u8((p.cg * a + d[1] * inv + 127) / 255);
+            d[2] = hwcfast::clamp_u8((p.cb * a + d[2] * inv + 127) / 255);
+            d[3] = 255;
+            d += 4;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Visibility (opaque occlusion) and damage tracking
+// ---------------------------------------------------------------------------
+
+void collapseRegion(std::vector<Rect>* region) {
+    if (region->size() <= 1) return;
+    Rect b = (*region)[0];
+    for (size_t i = 1; i < region->size(); ++i) {
+        const Rect& r = (*region)[i];
+        b.l = std::min(b.l, r.l);
+        b.t = std::min(b.t, r.t);
+        b.r = std::max(b.r, r.r);
+        b.b = std::max(b.b, r.b);
+    }
+    region->assign(1, b);
+}
+
+// For each layer, the part of the screen where it can affect the final image:
+// its display frame clipped to the screen, minus every opaque layer above it.
+// Returned rects are top-down disjoint-ish pieces in screen coordinates.
+std::vector<std::vector<Rect>> computeVisibleRegions(const std::vector<LayerPlan>& plans,
+                                                     int disp_w, int disp_h) {
+    const size_t n = plans.size();
+    std::vector<std::vector<Rect>> vis(n);
+    std::vector<Rect> occluders;
+    const Rect screen{0, 0, disp_w, disp_h};
+    for (size_t k = n; k-- > 0;) {
+        const LayerPlan& p = plans[k];
+        if (p.invisible) continue;
+        const Rect frame{p.frame_l, p.frame_t, p.frame_l + p.frame_w, p.frame_t + p.frame_h};
+        const Rect clipped = rectIntersect(frame, screen);
+        if (rectEmpty(clipped)) continue;
+        std::vector<Rect> region{clipped};
+        for (const Rect& occ : occluders) {
+            region = rectSubtract(region, occ);
+            if (region.empty()) break;
+            // Safety valve: a bounding box can only over-draw, never drop pixels.
+            if (region.size() > 64) collapseRegion(&region);
+        }
+        if (p.opaque) occluders.push_back(clipped);
+        if (!region.empty()) vis[k] = std::move(region);
+    }
+    return vis;
+}
+
+void accumulateRect(Rect* acc, bool* any, const Rect& r) {
+    if (rectEmpty(r)) return;
+    if (!*any) {
+        *acc = r;
+        *any = true;
+        return;
+    }
+    acc->l = std::min(acc->l, r.l);
+    acc->t = std::min(acc->t, r.t);
+    acc->r = std::max(acc->r, r.r);
+    acc->b = std::max(acc->b, r.b);
+}
+
+void addDamageIntersectVis(const Rect& r, const std::vector<Rect>& vis, Rect* acc, bool* any) {
+    for (const Rect& v : vis) {
+        const Rect x = rectIntersect(r, v);
+        if (!rectEmpty(x)) accumulateRect(acc, any, x);
+    }
+}
+
+// Map a layer's pre-transform source-buffer damage rects to screen space and
+// intersect them with the layer's visible region.  Per HWC2, numRects == 0 (or
+// never set) means the whole buffer changed; a single empty rect means the
+// layer's content is unchanged.
+void addLayerDamage(const Layer& l, const LayerPlan& p, const std::vector<Rect>& vis, Rect* acc,
+                    bool* any) {
+    if (p.solid || vis.empty()) return;
+    const Rect frame{p.frame_l, p.frame_t, p.frame_l + p.frame_w, p.frame_t + p.frame_h};
+    if (!l.has_damage || l.damage.empty()) {
+        addDamageIntersectVis(frame, vis, acc, any);
+        return;
+    }
+    for (const hwc_rect_t& r : l.damage) {
+        if (r.right <= r.left || r.bottom <= r.top) continue;  // unchanged / empty rect
+        const int sx0 = std::max(0, std::min(p.buf_w, r.left));
+        const int sy0 = std::max(0, std::min(p.buf_h, r.top));
+        const int sx1 = std::max(0, std::min(p.buf_w, r.right));
+        const int sy1 = std::max(0, std::min(p.buf_h, r.bottom));
+        if (sx1 <= sx0 || sy1 <= sy0) continue;
+        float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+        const float xs[4] = {static_cast<float>(sx0), static_cast<float>(sx1),
+                             static_cast<float>(sx0), static_cast<float>(sx1)};
+        const float ys[4] = {static_cast<float>(sy0), static_cast<float>(sy0),
+                             static_cast<float>(sy1), static_cast<float>(sy1)};
+        for (int k = 0; k < 4; ++k) {
+            const float u = xs[k] / static_cast<float>(p.buf_w);
+            const float v = ys[k] / static_cast<float>(p.buf_h);
+            float U, V;
+            forwardTransform(p.transform, u, v, &U, &V);
+            const float dx = static_cast<float>(p.frame_l) + U * static_cast<float>(p.frame_w);
+            const float dy = static_cast<float>(p.frame_t) + V * static_cast<float>(p.frame_h);
+            minx = std::min(minx, dx);
+            maxx = std::max(maxx, dx);
+            miny = std::min(miny, dy);
+            maxy = std::max(maxy, dy);
+        }
+        // One pixel of slack covers bilinear filter footprint.
+        Rect mapped;
+        mapped.l = static_cast<int>(std::floor(minx)) - 1;
+        mapped.t = static_cast<int>(std::floor(miny)) - 1;
+        mapped.r = static_cast<int>(std::ceil(maxx)) + 1;
+        mapped.b = static_cast<int>(std::ceil(maxy)) + 1;
+        addDamageIntersectVis(mapped, vis, acc, any);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DEVICE compositor (runs inside presentDisplay)
+// ---------------------------------------------------------------------------
+
+void presentDevice(HwcDevice* dev, Display* d, const std::vector<Layer*>& ordered, int W, int H,
+                   bool full_frame) {
+    const size_t n = ordered.size();
+    std::vector<LayerPlan> plans(n);
+    for (size_t i = 0; i < n; ++i) {
+        Layer* l = ordered[i];
+        const bool solid = (l->validated_composition == HWC2_COMPOSITION_SOLID_COLOR);
+        const char* reason = nullptr;
+        if (!makeLayerPlan(*l, solid, W, H, &plans[i], &reason)) {
+            LOGE("present: layer %llu no longer composable (%s); skipping frame",
+                 static_cast<unsigned long long>(l->id), reason ? reason : "unknown");
+            d->force_full_frame = true;
+            d->state_changed = true;
+            return;
+        }
+    }
+
+    const std::vector<std::vector<Rect>> vis = computeVisibleRegions(plans, W, H);
+
+    Rect dmg;
+    bool have_damage = false;
+    if (full_frame) {
+        dmg = Rect{0, 0, W, H};
+        have_damage = true;
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            addLayerDamage(*ordered[i], plans[i], vis[i], &dmg, &have_damage);
+        }
+    }
+    if (!have_damage) return;  // nothing visible changed: keep the previous frame
+
+    // ConvertRect() rounds the rectangle out to even coordinates; expand our
+    // composition box the same way so no stale pixel ever leaks into I420.
+    const int x0 = std::max(0, dmg.l) & ~1;
+    const int y0 = std::max(0, dmg.t) & ~1;
+    const int x1 = std::min(W, (dmg.r + 1) & ~1);
+    const int y1 = std::min(H, (dmg.b + 1) & ~1);
+    if (x1 <= x0 || y1 <= y0) return;
+    const int bw = x1 - x0;
+    const int bh = y1 - y0;
+    const Rect ad{x0, y0, x1, y1};
+
+    // Fastest path: topmost layer is an opaque, full-screen, untransformed 1:1
+    // buffer.  Convert straight from its buffer, skipping comp_buf entirely.
+    if (n > 0) {
+        const LayerPlan& top = plans[n - 1];
+        if (top.opaque && !top.solid && top.direct && top.frame_l == 0 && top.frame_t == 0 &&
+            top.frame_w == W && top.frame_h == H) {
+            void* map =
+                ::mmap(nullptr, static_cast<size_t>(top.handle.size), PROT_READ, MAP_SHARED,
+                       top.handle.fd, 0);
+            if (map == MAP_FAILED) {
+                LOGE("present: mmap top layer %llu failed: %s",
+                     static_cast<unsigned long long>(ordered[n - 1]->id), std::strerror(errno));
+                d->force_full_frame = true;
+                d->state_changed = true;
+                return;
+            }
+            const uint8_t* base = static_cast<const uint8_t*>(map) + top.handle.offset;
+            const bool ok = dev->fastpath.ConvertRect(base, top.stride_px * 4, x0, y0, bw, bh);
+            ::munmap(map, static_cast<size_t>(top.handle.size));
+            if (ok) {
+                dev->fastpath.Commit(x0, y0, bw, bh);
+                ++dev->seq_published;
+                if (x0 == 0 && y0 == 0 && bw == W && bh == H) ++dev->frames_full_convert;
+                else ++dev->frames_dirty_convert;
+            } else {
+                d->force_full_frame = true;
+                d->state_changed = true;
+            }
+            return;
+        }
+    }
+
+    // General DEVICE composition inside the damage bounding box only.
+    const size_t comp_size = static_cast<size_t>(W) * static_cast<size_t>(H) * 4;
+    if (dev->comp_buf.size() < comp_size) dev->comp_buf.resize(comp_size);
+    uint8_t* comp = dev->comp_buf.data();
+    for (int y = y0; y < y1; ++y) {
+        uint32_t* row = reinterpret_cast<uint32_t*>(comp + static_cast<size_t>(y) * W * 4);
+        std::fill(row + x0, row + x1, 0xFF000000u);
+    }
+
+    bool has_solid = false, has_scaled = false, has_transformed = false, has_blended = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (vis[i].empty()) continue;
+        const std::vector<Rect> draws = rectIntersectRegion(vis[i], ad);
+        if (draws.empty()) continue;
+        const LayerPlan& p = plans[i];
+        if (p.solid) {
+            has_solid = true;
         } else {
-            copyOpaqueRow(drow, srow, cols);
+            if (p.transform != kTransformNone) has_transformed = true;
+            if (!p.direct && !p.unit_scale) has_scaled = true;
         }
-    }
-    ::munmap(map, static_cast<size_t>(info.handle.size));
-    return true;
-}
+        if (p.blend != HWC2_BLEND_MODE_NONE && !p.opaque) has_blended = true;
 
-bool isFullScreenOpaque(const Layer& l, const FastPathInfo& info, int disp_w, int disp_h) {
-    return l.blend_mode == HWC2_BLEND_MODE_NONE && info.crop_w == disp_w && info.crop_h == disp_h &&
-           info.dst_x == 0 && info.dst_y == 0 && info.dst_w == disp_w && info.dst_h == disp_h;
-}
+        if (p.solid) {
+            for (const Rect& r : draws) drawSolidRegion(p, comp, W, r);
+            continue;
+        }
+        void* map = ::mmap(nullptr, static_cast<size_t>(p.handle.size), PROT_READ, MAP_SHARED,
+                           p.handle.fd, 0);
+        if (map == MAP_FAILED) {
+            LOGE("present: mmap layer %llu failed: %s",
+                 static_cast<unsigned long long>(ordered[i]->id), std::strerror(errno));
+            d->force_full_frame = true;
+            d->state_changed = true;
+            return;
+        }
+        const uint8_t* base = static_cast<const uint8_t*>(map) + p.handle.offset;
+        bool ok = true;
+        for (const Rect& r : draws) {
+            if (!drawBufferRegion(p, base, comp, W, r)) {
+                ok = false;
+                break;
+            }
+        }
+        ::munmap(map, static_cast<size_t>(p.handle.size));
+        if (!ok) {
+            LOGE("present: layer %llu clip out of buffer bounds; skipping frame",
+                 static_cast<unsigned long long>(ordered[i]->id));
+            d->force_full_frame = true;
+            d->state_changed = true;
+            return;
+        }
+    }
 
-// Returns true if any layer reported a non-empty damage region; fills bbox.
-bool computeDeviceDamage(const std::vector<Layer*>& ordered, int disp_w, int disp_h, bool full,
-                         int* bx, int* by, int* bw, int* bh) {
-    if (full) {
-        *bx = 0;
-        *by = 0;
-        *bw = disp_w;
-        *bh = disp_h;
-        return true;
+    if (dev->fastpath.ConvertRect(comp, W * 4, x0, y0, bw, bh)) {
+        dev->fastpath.Commit(x0, y0, bw, bh);
+        ++dev->seq_published;
+        if (x0 == 0 && y0 == 0 && bw == W && bh == H) ++dev->frames_full_convert;
+        else ++dev->frames_dirty_convert;
+        if (has_solid) ++dev->frames_solid;
+        if (has_scaled) ++dev->frames_scaled;
+        if (has_transformed) ++dev->frames_transformed;
+        if (has_blended) ++dev->frames_blended;
+    } else {
+        d->force_full_frame = true;
+        d->state_changed = true;
     }
-    int x0 = disp_w, y0 = disp_h, x1 = 0, y1 = 0;
-    bool any = false;
-    for (Layer* l : ordered) {
-        if (!l->has_damage || l->damage.empty()) {
-            *bx = 0;
-            *by = 0;
-            *bw = disp_w;
-            *bh = disp_h;
-            return true;
-        }
-        for (const hwc_rect_t& r : l->damage) {
-            if (r.right <= r.left || r.bottom <= r.top) continue;  // empty rect => no damage
-            int rx0 = l->display_frame.left + r.left;
-            int ry0 = l->display_frame.top + r.top;
-            int rx1 = l->display_frame.left + r.right;
-            int ry1 = l->display_frame.top + r.bottom;
-            rx0 = std::max(0, std::min<int>(disp_w, rx0));
-            rx1 = std::max(0, std::min<int>(disp_w, rx1));
-            ry0 = std::max(0, std::min<int>(disp_h, ry0));
-            ry1 = std::max(0, std::min<int>(disp_h, ry1));
-            if (rx1 <= rx0 || ry1 <= ry0) continue;
-            x0 = std::min(x0, rx0);
-            y0 = std::min(y0, ry0);
-            x1 = std::max(x1, rx1);
-            y1 = std::max(y1, ry1);
-            any = true;
-        }
-    }
-    if (!any) {
-        *bx = 0;
-        *by = 0;
-        *bw = disp_w;
-        *bh = disp_h;
-        return true;
-    }
-    *bx = x0;
-    *by = y0;
-    *bw = x1 - x0;
-    *bh = y1 - y0;
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -683,6 +1279,7 @@ int32_t hwc_create_layer(hwc2_device_t* device, hwc2_display_t display, hwc2_lay
     layer->state_dirty = true;
     *outLayer = layer->id;
     d->layers.emplace(layer->id, std::move(layer));
+    d->force_full_frame = true;
     return HWC2_ERROR_NONE;
 }
 
@@ -695,6 +1292,7 @@ int32_t hwc_destroy_layer(hwc2_device_t* device, hwc2_display_t display, hwc2_la
     if (it == d->layers.end()) return HWC2_ERROR_BAD_LAYER;
     if (it->second->acquire_fence >= 0) ::close(it->second->acquire_fence);
     d->layers.erase(it);
+    d->force_full_frame = true;
     return HWC2_ERROR_NONE;
 }
 
@@ -716,25 +1314,57 @@ int32_t hwc_validate_display(hwc2_device_t* device, hwc2_display_t display, uint
         return a->id < b->id;
     });
 
-    // Can we composite everything ourselves?
-    // SurfaceFlinger's requested composition type is only a hint: even if it
-    // asks for CLIENT, we accept DEVICE whenever every layer is fast-path
-    // composable (HWC2 allows overriding CLIENT with DEVICE).
+    const bool prev_all_device = d->all_device;
+    const int W = static_cast<int>(d->width);
+    const int H = static_cast<int>(d->height);
+
+    // Can we composite every layer ourselves?  Solid-color layers are always
+    // handled; buffer layers need a plan that our CPU compositor can render
+    // exactly.  SurfaceFlinger's requested composition type is only a hint
+    // (CLIENT is overridden to DEVICE when everything is composable; this is
+    // what keeps SwiftShader out of the normal path).
     bool all_device = true;
+    std::string first_fail;
     for (Layer* l : ordered) {
-        FastPathInfo info;
-        if (!makeFastPathInfo(*l, static_cast<int>(d->width), static_cast<int>(d->height), &info)) {
+        const bool is_solid = (l->composition == HWC2_COMPOSITION_SOLID_COLOR);
+        const bool known_type =
+            l->composition == HWC2_COMPOSITION_DEVICE ||
+            l->composition == HWC2_COMPOSITION_CLIENT ||
+            l->composition == HWC2_COMPOSITION_SOLID_COLOR ||
+            l->composition == HWC2_COMPOSITION_CURSOR;
+        const char* reason = nullptr;
+        bool ok = false;
+        if (!known_type) {
+            reason = "unsupported composition type";
+        } else {
+            LayerPlan plan;
+            ok = makeLayerPlan(*l, is_solid, W, H, &plan, &reason);
+        }
+        if (!ok) {
             all_device = false;
-            break;
+            const char* r = reason ? reason : "unknown";
+            ++dev->fallback_counts[r];
+            if (first_fail.empty()) {
+                first_fail = "layer " + std::to_string(l->id) + ": " + r;
+            }
         }
     }
 
     d->all_device = all_device;
     d->changed_types.clear();
     d->frame_types.clear();
-    bool state_changed = false;
+    // Full-frame recomposition is sticky until presented, and triggered by
+    // geometry/fingerprint changes, layer add/remove, or a DEVICE<->CLIENT
+    // mode switch.
+    bool state_changed = d->state_changed || d->force_full_frame;
+    if (prev_all_device != all_device) state_changed = true;
     for (Layer* l : ordered) {
-        const int32_t target = all_device ? HWC2_COMPOSITION_DEVICE : HWC2_COMPOSITION_CLIENT;
+        const int32_t target =
+            !all_device ? HWC2_COMPOSITION_CLIENT
+                        : (l->composition == HWC2_COMPOSITION_SOLID_COLOR
+                               ? HWC2_COMPOSITION_SOLID_COLOR
+                               : HWC2_COMPOSITION_DEVICE);
+        if (l->validated_composition != target) state_changed = true;
         l->validated_composition = target;
         d->frame_types.emplace_back(l->id, target);
         if (l->composition != target) d->changed_types.emplace_back(l->id, target);
@@ -748,6 +1378,7 @@ int32_t hwc_validate_display(hwc2_device_t* device, hwc2_display_t display, uint
 
     if (!all_device) {
         // Client target handle from a previous DEVICE-only frame may be stale.
+        if (d->client_fence >= 0) ::close(d->client_fence);
         d->client_target = nullptr;
         d->client_fence = -1;
         d->client_damage.clear();
@@ -755,9 +1386,23 @@ int32_t hwc_validate_display(hwc2_device_t* device, hwc2_display_t display, uint
 
     *outNumTypes = static_cast<uint32_t>(d->changed_types.size());
     *outNumRequests = 0;
-    LOGI("validate: %zu layer(s), mode=%s, changes=%zu", ordered.size(),
-         all_device ? "DEVICE" : "CLIENT", d->changed_types.size());
-    return d->changed_types.empty() ? HWC2_ERROR_NONE : HWC2_ERROR_HAS_CHANGES;
+
+    const size_t changes = d->changed_types.size();
+    const uint64_t now = nowMs();
+    if (all_device) {
+        if (d->last_logged_mode != 1 ||
+            (changes > 0 && now - d->validate_log_ms >= 2000)) {
+            LOGI("validate: %zu layer(s), mode=DEVICE, changes=%zu", ordered.size(), changes);
+            d->validate_log_ms = now;
+        }
+    } else if (d->fallback_reason != first_fail || now - d->fallback_log_ms >= 2000) {
+        LOGW("validate: %zu layer(s), mode=CLIENT (fallback: %s), changes=%zu", ordered.size(),
+             first_fail.empty() ? "unknown" : first_fail.c_str(), changes);
+        d->fallback_reason = first_fail.empty() ? "unknown" : first_fail;
+        d->fallback_log_ms = now;
+    }
+    d->last_logged_mode = all_device ? 1 : 0;
+    return changes == 0 ? HWC2_ERROR_NONE : HWC2_ERROR_HAS_CHANGES;
 }
 
 int32_t hwc_get_changed_composition_types(hwc2_device_t* device, hwc2_display_t display,
@@ -865,74 +1510,13 @@ int32_t hwc_present_display(hwc2_device_t* device, hwc2_display_t display,
 
     ++dev->frames_presented;
     d->validated = false;
-    const bool full_frame = d->state_changed;
+    const bool full_frame = d->state_changed || d->force_full_frame;
     d->state_changed = false;
+    d->force_full_frame = false;
 
     if (d->all_device) {
         ++dev->frames_device;
-        if (ordered.empty()) return HWC2_ERROR_NONE;
-
-        std::vector<FastPathInfo> infos(ordered.size());
-        bool ok = true;
-        for (size_t i = 0; i < ordered.size(); ++i) {
-            if (!makeFastPathInfo(*ordered[i], W, H, &infos[i])) {
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            LOGW("present: layer state changed after validate; skipping frame");
-            return HWC2_ERROR_NONE;
-        }
-
-        int bx = 0, by = 0, bw = W, bh = H;
-        // Fastest path: topmost layer is an opaque full-screen layer.  It
-        // completely hides every layer below it, so convert straight from its
-        // buffer without compositing.
-        Layer* top = ordered.back();
-        FastPathInfo& top_info = infos.back();
-        if (isFullScreenOpaque(*top, top_info, W, H)) {
-            computeDeviceDamage({top}, W, H, full_frame, &bx, &by, &bw, &bh);
-            void* map = ::mmap(nullptr, static_cast<size_t>(top_info.handle.size), PROT_READ,
-                               MAP_SHARED, top_info.handle.fd, 0);
-            if (map == MAP_FAILED) {
-                LOGE("present: mmap top layer failed: %s", std::strerror(errno));
-                return HWC2_ERROR_NONE;
-            }
-            const uint8_t* base = static_cast<const uint8_t*>(map) + top_info.handle.offset;
-            const int stride_bytes = top_info.stride_px * 4;
-            if (dev->fastpath.ConvertRect(base, stride_bytes, bx, by, bw, bh)) {
-                dev->fastpath.Commit(bx, by, bw, bh);
-                ++dev->seq_published;
-                if (bx == 0 && by == 0 && bw == W && bh == H) ++dev->frames_full_convert;
-                else ++dev->frames_dirty_convert;
-            }
-            ::munmap(map, static_cast<size_t>(top_info.handle.size));
-            return HWC2_ERROR_NONE;
-        }
-
-        // General DEVICE composition: opaque black background, layers in
-        // z-order (ascending), then convert the damage bounding box.
-        computeDeviceDamage(ordered, W, H, full_frame, &bx, &by, &bw, &bh);
-        const size_t comp_size = static_cast<size_t>(W) * H * 4;
-        if (dev->comp_buf.size() < comp_size) dev->comp_buf.resize(comp_size);
-        uint8_t* comp = dev->comp_buf.data();
-        for (int y = 0; y < H; ++y) {
-            uint32_t* row = reinterpret_cast<uint32_t*>(comp + static_cast<size_t>(y) * W * 4);
-            std::fill(row, row + W, 0xFF000000u);
-        }
-        for (size_t i = 0; i < ordered.size(); ++i) {
-            if (!compositeLayer(*ordered[i], infos[i], comp, W, H)) {
-                LOGE("present: composite layer %llu failed",
-                     static_cast<unsigned long long>(ordered[i]->id));
-            }
-        }
-        if (dev->fastpath.ConvertRect(comp, W * 4, bx, by, bw, bh)) {
-            dev->fastpath.Commit(bx, by, bw, bh);
-            ++dev->seq_published;
-            if (bx == 0 && by == 0 && bw == W && bh == H) ++dev->frames_full_convert;
-            else ++dev->frames_dirty_convert;
-        }
+        presentDevice(dev, d, ordered, W, H, full_frame);
         return HWC2_ERROR_NONE;
     }
 
@@ -955,6 +1539,9 @@ int32_t hwc_present_display(hwc2_device_t* device, hwc2_display_t display,
     }
     int bx = 0, by = 0, bw = W, bh = H;
     if (!full_frame && !d->client_damage.empty()) {
+        // Same semantics as setLayerSurfaceDamage: an empty vector above means
+        // numRects == 0 (whole buffer damaged); with at least one rect, empty
+        // rects mean no change, and a list of only empty rects means no damage.
         int x0 = W, y0 = H, x1 = 0, y1 = 0;
         bool any = false;
         for (const hwc_rect_t& r : d->client_damage) {
@@ -965,12 +1552,18 @@ int32_t hwc_present_display(hwc2_device_t* device, hwc2_display_t display,
             y1 = std::max<int>(y1, std::min(H, r.bottom));
             any = true;
         }
-        if (any && x1 > x0 && y1 > y0) {
-            bx = x0;
-            by = y0;
-            bw = x1 - x0;
-            bh = y1 - y0;
-        }
+        if (!any || x1 <= x0 || y1 <= y0) return HWC2_ERROR_NONE;
+        // ConvertRect() rounds the rectangle out to even coordinates; do the
+        // same for the composition box and the published damage metadata.
+        x0 &= ~1;
+        y0 &= ~1;
+        x1 = std::min(W, (x1 + 1) & ~1);
+        y1 = std::min(H, (y1 + 1) & ~1);
+        if (x1 <= x0 || y1 <= y0) return HWC2_ERROR_NONE;
+        bx = x0;
+        by = y0;
+        bw = x1 - x0;
+        bh = y1 - y0;
     }
     void* map = ::mmap(nullptr, static_cast<size_t>(hi.size), PROT_READ, MAP_SHARED, hi.fd, 0);
     if (map == MAP_FAILED) {
@@ -1029,10 +1622,11 @@ int32_t hwc_set_layer_buffer(hwc2_device_t* device, hwc2_display_t display, hwc2
     }
     if (l->acquire_fence >= 0) ::close(l->acquire_fence);
     l->acquire_fence = acquireFence;
-    if (l->buffer != buffer) {
-        l->buffer = buffer;
-        l->state_dirty = true;
-    }
+    // A new buffer with the same geometry is a normal content update: it does
+    // not force full-frame damage (setLayerSurfaceDamage drives that).  We do
+    // keep the handle even for CLIENT-requested layers because validateDisplay
+    // may promote them to DEVICE when everything is CPU-composable.
+    l->buffer = buffer;
     return HWC2_ERROR_NONE;
 }
 
@@ -1056,7 +1650,12 @@ int32_t hwc_set_layer_blend_mode(hwc2_device_t* device, hwc2_display_t display, 
 int32_t hwc_set_layer_color(hwc2_device_t* device, hwc2_display_t display, hwc2_layer_t layer,
                             hwc_color_t color) {
     LAYER_FN_BEGIN(device, display, layer);
-    l->color = color;
+    // Per HWC2, setLayerColor only has an effect while the layer's requested
+    // composition type is SOLID_COLOR.
+    if (l->composition == HWC2_COMPOSITION_SOLID_COLOR) {
+        l->color = color;
+        l->has_color = true;
+    }
     return HWC2_ERROR_NONE;
 }
 
@@ -1157,38 +1756,61 @@ int32_t hwc_set_vsync_enabled(hwc2_device_t* device, hwc2_display_t display, int
 void hwc_dump(hwc2_device_t* device, uint32_t* outSize, char* outBuffer) {
     if (!outSize) return;
     HwcDevice* dev = toDevice(device);
-    char buf[1024];
-    int n = 0;
+    std::string out;
     {
         std::lock_guard<std::mutex> lk(dev->mutex);
         const Display& d = dev->display;
-        n = std::snprintf(
-            buf, sizeof(buf),
-            "Redroid Ultra HWC\n"
-            "  display: %ux%u @ %u.%03u Hz, dpi %u\n"
-            "  layers: %zu\n"
-            "  frames: presented=%llu device=%llu client=%llu full=%llu dirty=%llu seq=%llu\n"
-            "  shm: %s (valid=%d, seq=%llu)\n",
-            d.width, d.height, 1000000000u / std::max(1u, d.vsync_period_ns),
-            static_cast<unsigned>((1000000000000ull / std::max(1u, d.vsync_period_ns)) % 1000), d.dpi_x, d.layers.size(),
-            static_cast<unsigned long long>(dev->frames_presented),
-            static_cast<unsigned long long>(dev->frames_device),
-            static_cast<unsigned long long>(dev->frames_client),
-            static_cast<unsigned long long>(dev->frames_full_convert),
-            static_cast<unsigned long long>(dev->frames_dirty_convert),
-            static_cast<unsigned long long>(dev->seq_published), kShmPath,
-            dev->fastpath.valid() ? 1 : 0,
-            static_cast<unsigned long long>(dev->fastpath.seq()));
-        if (n < 0) n = 0;
-        if (static_cast<size_t>(n) >= sizeof(buf)) n = sizeof(buf) - 1;
+        char line[512];
+        std::snprintf(line, sizeof(line),
+                      "Redroid Ultra HWC\n"
+                      "  display: %ux%u @ %u.%03u Hz, dpi %u\n"
+                      "  layers: %zu\n",
+                      d.width, d.height, 1000000000u / std::max(1u, d.vsync_period_ns),
+                      static_cast<unsigned>((1000000000000ull /
+                                             std::max(1u, d.vsync_period_ns)) %
+                                            1000),
+                      d.dpi_x, d.layers.size());
+        out += line;
+        std::snprintf(line, sizeof(line),
+                      "  frames: presented=%llu device=%llu client=%llu full=%llu dirty=%llu "
+                      "seq=%llu\n",
+                      static_cast<unsigned long long>(dev->frames_presented),
+                      static_cast<unsigned long long>(dev->frames_device),
+                      static_cast<unsigned long long>(dev->frames_client),
+                      static_cast<unsigned long long>(dev->frames_full_convert),
+                      static_cast<unsigned long long>(dev->frames_dirty_convert),
+                      static_cast<unsigned long long>(dev->seq_published));
+        out += line;
+        std::snprintf(line, sizeof(line),
+                      "  features: solid=%llu scaled=%llu transformed=%llu blended=%llu\n",
+                      static_cast<unsigned long long>(dev->frames_solid),
+                      static_cast<unsigned long long>(dev->frames_scaled),
+                      static_cast<unsigned long long>(dev->frames_transformed),
+                      static_cast<unsigned long long>(dev->frames_blended));
+        out += line;
+        std::snprintf(line, sizeof(line), "  last_fallback: %s\n",
+                      d.fallback_reason.empty() ? "none" : d.fallback_reason.c_str());
+        out += line;
+        if (!dev->fallback_counts.empty()) {
+            std::string reasons = "  fallback_reasons:";
+            for (const auto& kv : dev->fallback_counts) {
+                reasons += " " + kv.first + "=" + std::to_string(kv.second) + ";";
+            }
+            reasons += "\n";
+            out += reasons;
+        }
+        std::snprintf(line, sizeof(line), "  shm: %s (valid=%d, seq=%llu)\n", kShmPath,
+                      dev->fastpath.valid() ? 1 : 0,
+                      static_cast<unsigned long long>(dev->fastpath.seq()));
+        out += line;
     }
-    const uint32_t len = static_cast<uint32_t>(n);
+    const uint32_t len = static_cast<uint32_t>(out.size());
     if (!outBuffer) {
         *outSize = len;
         return;
     }
     const uint32_t copy = std::min(*outSize, len);
-    std::memcpy(outBuffer, buf, copy);
+    std::memcpy(outBuffer, out.data(), copy);
     *outSize = copy;
 }
 
