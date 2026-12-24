@@ -153,4 +153,4 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 - 日常检查：`ps -o pid,pcpu,rss,etime,cmd -C cloudphone_agent`、`docker stats --no-stream redroid1 coturn`。
 - HWC 诊断：`adb -s 127.0.0.1:5555 shell dumpsys SurfaceFlinger | grep -A12 "Redroid Ultra HWC"` 可查看 `frames`（device/client/full/dirty）、`features`（solid/scaled/transformed/blended）、`last_fallback` 与 `fallback_reasons`；若 `client` 持续增长，按 `fallback_reasons` 定位无法由 CPU 合成器精确绘制的图层。
 - `POST /offer` 已支持基于 `CLOUDPHONE_TURN_PASS`（`X-Turn-Password` 请求头）的密码校验（未匹配返回 `401`），但公网暴露 `8080` 仍建议结合防火墙白名单或前置反向代理/HTTPS。
-- 产物与发布：`scripts/deploy_all.sh` 会自动编译 `cloudphone_agent` 并从 GitHub Release `v0.1.0-artifacts` 补齐 `hwcomposer.redroid.so` 及 32/64 位音频 HAL 包装层/原厂库；若容器侧 `EventHub` 因权限无法打开 `/dev/input/event4`，可按需临时调整 `CLOUDPHONE_ADB_TOUCH`（`1` 或 `2`）排查。
+- 产物与发布：`scripts/deploy_all.sh` 会自动编译 `cloudphone_agent` 并从 GitHub Release `latest`（当前为 `v0.2.0-artifacts`）补齐 `hwcomposer.redroid.so` 及 32/64 位音频 HAL 包装层/原厂库；若容器侧 `EventHub` 因权限无法打开 `/dev/input/event4`，可按需临时调整 `CLOUDPHONE_ADB_TOUCH`（`1` 或 `2`）排查。
