@@ -9,6 +9,8 @@ CMakeFiles/
 
 # Runtime & data
 deploy/data/
+deploy/artifacts/
+deploy/.env
 data/
 *.log
 *.shm

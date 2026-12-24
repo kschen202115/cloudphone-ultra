@@ -103,8 +103,38 @@ echo "== [4/7] agent environment + pre-created shared memory =="
 # open this existing file (agent also binds the notify socket in this dir).
 install -d -m 0755 "${DATA_DIR}/local/tmp"
 SHM_FILE="${DATA_DIR}/local/tmp/hwc_fb.shm"
-REDROID_W="${REDROID_WIDTH:-720}"
-REDROID_H="${REDROID_HEIGHT:-1280}"
+COMPOSE_ENV="${SCRIPT_DIR}/.env"
+read_env_val() {
+    local file="$1" key="$2"
+    [ -f "${file}" ] || return 0
+    grep -E "^${key}=" "${file}" | tail -n1 | cut -d= -f2- || true
+}
+EXISTING_W="$(read_env_val "${COMPOSE_ENV}" REDROID_WIDTH)"
+EXISTING_H="$(read_env_val "${COMPOSE_ENV}" REDROID_HEIGHT)"
+EXISTING_DPI="$(read_env_val "${COMPOSE_ENV}" REDROID_DPI)"
+EXISTING_FPS="$(read_env_val "${COMPOSE_ENV}" REDROID_FPS)"
+EXISTING_ADB_TOUCH="0"
+EXISTING_BITRATE=""
+if [ -f /etc/cloudphone/agent.env ]; then
+    [ -z "${EXISTING_W}" ] && EXISTING_W="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_WIDTH)"
+    [ -z "${EXISTING_H}" ] && EXISTING_H="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_HEIGHT)"
+    [ -z "${EXISTING_FPS}" ] && EXISTING_FPS="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_FPS)"
+    v="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_ADB_TOUCH)"
+    [ -n "${v}" ] && EXISTING_ADB_TOUCH="${v}"
+    EXISTING_BITRATE="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_BITRATE)"
+fi
+REDROID_W="${REDROID_WIDTH:-${EXISTING_W:-720}}"
+REDROID_H="${REDROID_HEIGHT:-${EXISTING_H:-1280}}"
+REDROID_D="${REDROID_DPI:-${EXISTING_DPI:-240}}"
+REDROID_F="${REDROID_FPS:-${EXISTING_FPS:-25}}"
+cat >"${COMPOSE_ENV}" <<EOF
+REDROID_WIDTH=${REDROID_W}
+REDROID_HEIGHT=${REDROID_H}
+REDROID_DPI=${REDROID_D}
+REDROID_FPS=${REDROID_F}
+EOF
+chmod 644 "${COMPOSE_ENV}"
+echo "synced ${COMPOSE_ENV} (${REDROID_W}x${REDROID_H}@${REDROID_F}fps, dpi=${REDROID_D})"
 SHM_SIZE=$((64 + REDROID_W * REDROID_H * 3 / 2))
 if [ ! -e "${SHM_FILE}" ]; then
     truncate -s "${SHM_SIZE}" "${SHM_FILE}"
@@ -114,11 +144,6 @@ if [ "$(stat -c %s "${SHM_FILE}" 2>/dev/null || echo 0)" -lt "${SHM_SIZE}" ]; th
 fi
 chmod 666 "${SHM_FILE}"
 echo "pre-created ${SHM_FILE} ($(stat -c %s "${SHM_FILE}") bytes, mode 666)"
-EXISTING_ADB_TOUCH="0"
-if [ -f /etc/cloudphone/agent.env ]; then
-  v="$(grep -E '^CLOUDPHONE_ADB_TOUCH=' /etc/cloudphone/agent.env | tail -n1 | cut -d= -f2- || true)"
-  [ -n "${v}" ] && EXISTING_ADB_TOUCH="${v}"
-fi
 cat >/etc/cloudphone/agent.env <<EOF
 CLOUDPHONE_SHM=${DATA_DIR}/local/tmp/hwc_fb.shm
 CLOUDPHONE_SOCK=${DATA_DIR}/local/tmp/hwc_notify.sock
@@ -134,8 +159,8 @@ CLOUDPHONE_TURN_HOST=127.0.0.1
 CLOUDPHONE_TURN_PORT=3478
 CLOUDPHONE_TURN_USER=${TURN_USER}
 CLOUDPHONE_TURN_PASS=${TURN_PASS}
-CLOUDPHONE_FPS=${CLOUDPHONE_FPS:-${REDROID_FPS:-25}}
-CLOUDPHONE_BITRATE=${CLOUDPHONE_BITRATE:-1400}
+CLOUDPHONE_FPS=${CLOUDPHONE_FPS:-${REDROID_F}}
+CLOUDPHONE_BITRATE=${CLOUDPHONE_BITRATE:-${EXISTING_BITRATE:-1400}}
 CLOUDPHONE_LOG_LEVEL=1
 EOF
 chmod 600 /etc/cloudphone/agent.env

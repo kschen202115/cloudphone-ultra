@@ -123,6 +123,13 @@ int propInt(const char* name, int def) {
     return v > 0 ? v : def;
 }
 
+struct CachedBufferDims {
+    const void* handle = nullptr;
+    int fd = -1;
+    int size = 0;
+    int w = 0, h = 0, stride_px = 0;
+};
+
 struct Layer {
     hwc2_layer_t id = 0;
     uint32_t z = 0;
@@ -145,6 +152,11 @@ struct Layer {
     // State fingerprint used to detect geometry changes between presents.
     uint64_t fingerprint = 0;
     bool state_dirty = true;
+
+    // Full-buffer dimensions learned from full-frame crops of this layer's
+    // gralloc handles (the handle itself has no width/height/stride).  Allows
+    // exact rendering of SurfaceFlinger's animated sub-rectangle crops.
+    mutable std::vector<CachedBufferDims> dims_cache;
 };
 
 struct Rect {
@@ -199,6 +211,7 @@ struct LayerPlan {
 
     HandleInfo handle;
     int buf_w = 0, buf_h = 0, stride_px = 0;
+    int crop_l = 0, crop_t = 0, crop_r = 0, crop_b = 0;  // source crop inside buffer
     int32_t transform = kTransformNone;
     int32_t blend = HWC2_BLEND_MODE_NONE;
     int pa255 = 255;  // plane alpha quantised to 0..255
@@ -468,32 +481,30 @@ bool makeLayerPlan(const Layer& l, bool want_solid, int disp_w, int disp_h, Laye
     }
     out->transform = l.transform;
 
-    const float cl = l.source_crop.left;
-    const float ct = l.source_crop.top;
-    const float cr = l.source_crop.right;
-    const float cb = l.source_crop.bottom;
-    if (!std::isfinite(cl) || !std::isfinite(ct) || !std::isfinite(cr) || !std::isfinite(cb) ||
-        !(cr > cl) || !(cb > ct)) {
+    const float clf = l.source_crop.left;
+    const float ctf = l.source_crop.top;
+    const float crf = l.source_crop.right;
+    const float cbf = l.source_crop.bottom;
+    if (!std::isfinite(clf) || !std::isfinite(ctf) || !std::isfinite(crf) || !std::isfinite(cbf) ||
+        !(crf > clf) || !(cbf > ctf)) {
         if (reason) *reason = "invalid source crop";
         return false;
     }
-    if (!integralFloat(cl) || !integralFloat(ct) || !integralFloat(cr) || !integralFloat(cb)) {
+    if (!integralFloat(clf) || !integralFloat(ctf) || !integralFloat(crf) || !integralFloat(cbf)) {
         if (reason) *reason = "fractional source crop";
         return false;
     }
-    // gralloc.redroid does not expose width/height/stride in its handle, so
-    // only full-buffer crops starting at (0,0) can be validated safely.
-    if (std::lround(cl) != 0 || std::lround(ct) != 0) {
-        if (reason) *reason = "sub-rect source crop";
-        return false;
-    }
-    const int cw = static_cast<int>(std::lround(cr));
-    const int ch = static_cast<int>(std::lround(cb));
-    if (cw <= 0 || ch <= 0) {
+    const int crop_l = static_cast<int>(std::lround(clf));
+    const int crop_t = static_cast<int>(std::lround(ctf));
+    const int crop_r = static_cast<int>(std::lround(crf));
+    const int crop_b = static_cast<int>(std::lround(cbf));
+    const int cw = crop_r - crop_l;
+    const int ch = crop_b - crop_t;
+    if (crop_l < 0 || crop_t < 0 || cw <= 0 || ch <= 0) {
         if (reason) *reason = "empty source crop";
         return false;
     }
-    if (cw > (1 << 20) || ch > (1 << 20)) {
+    if (crop_r > (1 << 20) || crop_b > (1 << 20)) {
         if (reason) *reason = "oversized source buffer";
         return false;
     }
@@ -504,17 +515,71 @@ bool makeLayerPlan(const Layer& l, bool want_solid, int disp_w, int disp_h, Laye
         return false;
     }
     // gralloc.redroid allocation: stride = align(w, 2), height padded to even,
-    // size = roundPage(align(h, 2) * stride * 4 + 4).  Matching the exact
-    // allocation size proves both dimensions and a 4bpp RGBA/RGBX format.
-    const int stride_px = (cw + 1) & ~1;
-    const uint64_t pixel_bytes =
-        static_cast<uint64_t>((ch + 1) & ~1) * static_cast<uint64_t>(stride_px) * 4ull;
-    const uint64_t raw = pixel_bytes + 4ull;
-    const uint64_t rounded = (raw + 4095ull) & ~4095ull;
-    if (rounded != static_cast<uint64_t>(hi.size)) {
-        if (reason) *reason = "non-RGBA buffer or size mismatch";
+    // size = roundPage(align(h, 2) * stride * 4 + 4).  The handle has no
+    // width/height/stride/format, so a crop starting at (0,0) whose size
+    // matches the allocation is treated as the full buffer and remembered per
+    // handle.  SurfaceFlinger's transition animations then crop a sub-rectangle
+    // of that same buffer (wallpaper zoom, navigation bar rotation), which can
+    // be rendered exactly using the cached full dimensions.
+    auto roundedAlloc = [](uint64_t w, uint64_t h) -> uint64_t {
+        const uint64_t stride = (w + 1ull) & ~1ull;
+        const uint64_t padded_h = (h + 1ull) & ~1ull;
+        const uint64_t raw = padded_h * stride * 4ull + 4ull;
+        return (raw + 4095ull) & ~4095ull;
+    };
+
+    int full_w = 0, full_h = 0, stride_px = 0;
+    bool have_dims = false;
+    if (crop_l == 0 && crop_t == 0 &&
+        roundedAlloc(static_cast<uint64_t>(crop_r), static_cast<uint64_t>(crop_b)) ==
+            static_cast<uint64_t>(hi.size)) {
+        full_w = crop_r;
+        full_h = crop_b;
+        stride_px = (full_w + 1) & ~1;
+        have_dims = true;
+        CachedBufferDims entry;
+        entry.handle = l.buffer;
+        entry.fd = hi.fd;
+        entry.size = hi.size;
+        entry.w = full_w;
+        entry.h = full_h;
+        entry.stride_px = stride_px;
+        auto& cache = l.dims_cache;
+        bool found = false;
+        for (CachedBufferDims& e : cache) {
+            if (e.handle == entry.handle && e.fd == entry.fd && e.size == entry.size) {
+                e = entry;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (cache.size() >= 8) cache.erase(cache.begin());
+            cache.push_back(entry);
+        }
+    } else {
+        for (const CachedBufferDims& e : l.dims_cache) {
+            if (e.handle == l.buffer && e.fd == hi.fd && e.size == hi.size && crop_r <= e.w &&
+                crop_b <= e.h && e.stride_px == ((e.w + 1) & ~1) &&
+                roundedAlloc(static_cast<uint64_t>(e.w), static_cast<uint64_t>(e.h)) ==
+                    static_cast<uint64_t>(hi.size)) {
+                full_w = e.w;
+                full_h = e.h;
+                stride_px = e.stride_px;
+                have_dims = true;
+                break;
+            }
+        }
+    }
+    if (!have_dims) {
+        if (reason) {
+            *reason = (crop_l != 0 || crop_t != 0) ? "sub-rect source crop"
+                                                   : "non-RGBA buffer or size mismatch";
+        }
         return false;
     }
+    const uint64_t pixel_bytes =
+        static_cast<uint64_t>((full_h + 1) & ~1) * static_cast<uint64_t>(stride_px) * 4ull;
     if (static_cast<uint64_t>(hi.offset) + pixel_bytes > static_cast<uint64_t>(hi.size)) {
         if (reason) *reason = "buffer offset out of range";
         return false;
@@ -522,9 +587,13 @@ bool makeLayerPlan(const Layer& l, bool want_solid, int disp_w, int disp_h, Laye
 
     out->valid = true;
     out->handle = hi;
-    out->buf_w = cw;
-    out->buf_h = ch;
+    out->buf_w = full_w;
+    out->buf_h = full_h;
     out->stride_px = stride_px;
+    out->crop_l = crop_l;
+    out->crop_t = crop_t;
+    out->crop_r = crop_r;
+    out->crop_b = crop_b;
     // blend NONE ignores per-pixel alpha and plane alpha (SurfaceFlinger only
     // sets sub-1 plane alpha with PREMULTIPLIED/COVERAGE; alpha 0 is skipped).
     out->opaque = (l.blend_mode == HWC2_BLEND_MODE_NONE) && !out->invisible;
@@ -671,9 +740,11 @@ bool drawBufferRegion(const LayerPlan& p, const uint8_t* base, uint8_t* comp, in
     if (p.direct) {
         const int sx0 = clip.l - p.frame_l;
         const int sy0 = clip.t - p.frame_t;
-        if (sx0 < 0 || sy0 < 0 || sx0 + width > p.buf_w || sy0 + rows > p.buf_h) return false;
-        const uint8_t* src =
-            base + static_cast<size_t>(sy0) * stride_bytes + static_cast<size_t>(sx0) * 4;
+        if (sx0 < 0 || sy0 < 0 || sx0 + width > p.crop_r - p.crop_l ||
+            sy0 + rows > p.crop_b - p.crop_t)
+            return false;
+        const uint8_t* src = base + static_cast<size_t>(p.crop_t + sy0) * stride_bytes +
+                             static_cast<size_t>(p.crop_l + sx0) * 4;
         uint8_t* dst = dst0;
         for (int y = 0; y < rows; ++y) {
             if (p.blend == HWC2_BLEND_MODE_NONE) {
@@ -689,6 +760,8 @@ bool drawBufferRegion(const LayerPlan& p, const uint8_t* base, uint8_t* comp, in
         return true;
     }
 
+    const int cw = p.crop_r - p.crop_l;
+    const int ch = p.crop_b - p.crop_t;
     const float dU = 1.0f / static_cast<float>(p.frame_w);
     if (p.unit_scale) {
         // Exact 1:1 flip/rotation: every destination pixel maps onto a whole
@@ -700,19 +773,19 @@ bool drawBufferRegion(const LayerPlan& p, const uint8_t* base, uint8_t* comp, in
                 (static_cast<float>(clip.l - p.frame_l) + 0.5f) / static_cast<float>(p.frame_w);
             float u, v, du, dv;
             inverseRowStart(p.transform, U0, V, dU, &u, &v, &du, &dv);
-            float sx = u * static_cast<float>(p.buf_w);
-            float sy = v * static_cast<float>(p.buf_h);
-            const float dsx = du * static_cast<float>(p.buf_w);
-            const float dsy = dv * static_cast<float>(p.buf_h);
+            float sx = u * static_cast<float>(cw);
+            float sy = v * static_cast<float>(ch);
+            const float dsx = du * static_cast<float>(cw);
+            const float dsy = dv * static_cast<float>(ch);
             uint8_t* drow = comp + static_cast<size_t>(y) * disp_w * 4 +
                            static_cast<size_t>(clip.l) * 4;
             for (int x = 0; x < width; ++x) {
                 int ix = static_cast<int>(std::floor(sx));
                 int iy = static_cast<int>(std::floor(sy));
-                if (ix < 0) ix = 0; else if (ix >= p.buf_w) ix = p.buf_w - 1;
-                if (iy < 0) iy = 0; else if (iy >= p.buf_h) iy = p.buf_h - 1;
-                const uint8_t* s =
-                    base + static_cast<size_t>(iy) * stride_bytes + static_cast<size_t>(ix) * 4;
+                if (ix < 0) ix = 0; else if (ix >= cw) ix = cw - 1;
+                if (iy < 0) iy = 0; else if (iy >= ch) iy = ch - 1;
+                const uint8_t* s = base + static_cast<size_t>(p.crop_t + iy) * stride_bytes +
+                                   static_cast<size_t>(p.crop_l + ix) * 4;
                 blendPixel(drow, s[0], s[1], s[2], s[3], p.blend, p.pa255);
                 drow += 4;
                 sx += dsx;
@@ -723,21 +796,23 @@ bool drawBufferRegion(const LayerPlan& p, const uint8_t* base, uint8_t* comp, in
     }
 
     // Scaled / bilinear path.
+    const uint8_t* crop_base =
+        base + static_cast<size_t>(p.crop_t) * stride_bytes + static_cast<size_t>(p.crop_l) * 4;
     for (int y = clip.t; y < clip.b; ++y) {
         const float V = (static_cast<float>(y - p.frame_t) + 0.5f) / static_cast<float>(p.frame_h);
         const float U0 =
             (static_cast<float>(clip.l - p.frame_l) + 0.5f) / static_cast<float>(p.frame_w);
         float u, v, du, dv;
         inverseRowStart(p.transform, U0, V, dU, &u, &v, &du, &dv);
-        float sx = u * static_cast<float>(p.buf_w) - 0.5f;
-        float sy = v * static_cast<float>(p.buf_h) - 0.5f;
-        const float dsx = du * static_cast<float>(p.buf_w);
-        const float dsy = dv * static_cast<float>(p.buf_h);
+        float sx = u * static_cast<float>(cw) - 0.5f;
+        float sy = v * static_cast<float>(ch) - 0.5f;
+        const float dsx = du * static_cast<float>(cw);
+        const float dsy = dv * static_cast<float>(ch);
         uint8_t* drow =
             comp + static_cast<size_t>(y) * disp_w * 4 + static_cast<size_t>(clip.l) * 4;
         for (int x = 0; x < width; ++x) {
             uint8_t s[4];
-            sampleBilinear(base, stride_bytes, p.buf_w, p.buf_h, sx, sy, s);
+            sampleBilinear(crop_base, stride_bytes, cw, ch, sx, sy, s);
             blendPixel(drow, s[0], s[1], s[2], s[3], p.blend, p.pa255);
             drow += 4;
             sx += dsx;
@@ -851,21 +926,23 @@ void addLayerDamage(const Layer& l, const LayerPlan& p, const std::vector<Rect>&
         addDamageIntersectVis(frame, vis, acc, any);
         return;
     }
+    const int crop_w = p.crop_r - p.crop_l;
+    const int crop_h = p.crop_b - p.crop_t;
     for (const hwc_rect_t& r : l.damage) {
         if (r.right <= r.left || r.bottom <= r.top) continue;  // unchanged / empty rect
-        const int sx0 = std::max(0, std::min(p.buf_w, r.left));
-        const int sy0 = std::max(0, std::min(p.buf_h, r.top));
-        const int sx1 = std::max(0, std::min(p.buf_w, r.right));
-        const int sy1 = std::max(0, std::min(p.buf_h, r.bottom));
+        const int sx0 = std::max(p.crop_l, std::min(p.crop_r, r.left));
+        const int sy0 = std::max(p.crop_t, std::min(p.crop_b, r.top));
+        const int sx1 = std::max(p.crop_l, std::min(p.crop_r, r.right));
+        const int sy1 = std::max(p.crop_t, std::min(p.crop_b, r.bottom));
         if (sx1 <= sx0 || sy1 <= sy0) continue;
         float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
-        const float xs[4] = {static_cast<float>(sx0), static_cast<float>(sx1),
-                             static_cast<float>(sx0), static_cast<float>(sx1)};
-        const float ys[4] = {static_cast<float>(sy0), static_cast<float>(sy0),
-                             static_cast<float>(sy1), static_cast<float>(sy1)};
+        const float xs[4] = {static_cast<float>(sx0 - p.crop_l), static_cast<float>(sx1 - p.crop_l),
+                             static_cast<float>(sx0 - p.crop_l), static_cast<float>(sx1 - p.crop_l)};
+        const float ys[4] = {static_cast<float>(sy0 - p.crop_t), static_cast<float>(sy0 - p.crop_t),
+                             static_cast<float>(sy1 - p.crop_t), static_cast<float>(sy1 - p.crop_t)};
         for (int k = 0; k < 4; ++k) {
-            const float u = xs[k] / static_cast<float>(p.buf_w);
-            const float v = ys[k] / static_cast<float>(p.buf_h);
+            const float u = xs[k] / static_cast<float>(crop_w);
+            const float v = ys[k] / static_cast<float>(crop_h);
             float U, V;
             forwardTransform(p.transform, u, v, &U, &V);
             const float dx = static_cast<float>(p.frame_l) + U * static_cast<float>(p.frame_w);
@@ -947,7 +1024,9 @@ void presentDevice(HwcDevice* dev, Display* d, const std::vector<Layer*>& ordere
                 d->state_changed = true;
                 return;
             }
-            const uint8_t* base = static_cast<const uint8_t*>(map) + top.handle.offset;
+            const uint8_t* base = static_cast<const uint8_t*>(map) + top.handle.offset +
+                                  static_cast<size_t>(top.crop_t) * top.stride_px * 4 +
+                                  static_cast<size_t>(top.crop_l) * 4;
             const bool ok = dev->fastpath.ConvertRect(base, top.stride_px * 4, x0, y0, bw, bh);
             ::munmap(map, static_cast<size_t>(top.handle.size));
             if (ok) {

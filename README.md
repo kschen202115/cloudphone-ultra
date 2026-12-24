@@ -42,7 +42,7 @@ cloudphone-ultra/
 ## 2. 核心设计说明
 
 - **无 KVM 部署**：`deploy/docker-compose.yml` 使用 `privileged: true` + `androidboot.redroid_gpu_mode=guest`，不挂载 `/dev/kvm`。
-- **HWC2 软件合成路径**：`validateDisplay` 逐层检查是否能由 CPU 合成器精确绘制——支持 RGBA/RGBX 缓冲的 8 种翻转/旋转 transform、任意缩放（双线性）、plane alpha、`NONE`/`PREMULTIPLIED`/`COVERAGE` 混合以及 `SOLID_COLOR` 纯色层；全部层可合成时统一走 `DEVICE`（纯色层保持 `SOLID_COLOR`），`presentDisplay` 只重绘 damage 包围盒（向外对齐到偶数像素），跳过被不透明层完全遮挡的区域，顶层不透明全屏层直接 NEON 转 I420，其余在内部 RGBA 缓冲中按 z 序软件合成后转 I420；仅当存在无法精确合成的层（子矩形 source crop、非 RGBA/大小不匹配的 gralloc buffer、`SIDEBAND` 等）时整帧回退 `CLIENT`（SwiftShader），并将首个失败图层与原因限频写入 logcat 与 `dumpsys` 诊断（`fallback_reasons`/`last_fallback`）。`seq` 递增后通过 Unix datagram 唤醒 Agent。
+- **HWC2 软件合成路径**：`validateDisplay` 逐层检查是否能由 CPU 合成器精确绘制——支持 RGBA/RGBX 缓冲的 8 种翻转/旋转 transform、任意缩放（双线性）、基于缓冲尺寸缓存的子矩形 source crop、plane alpha、`NONE`/`PREMULTIPLIED`/`COVERAGE` 混合以及 `SOLID_COLOR` 纯色层；全部层可合成时统一走 `DEVICE`（纯色层保持 `SOLID_COLOR`），`presentDisplay` 只重绘 damage 包围盒（向外对齐到偶数像素），跳过被不透明层完全遮挡的区域，顶层不透明全屏层直接 NEON 转 I420，其余在内部 RGBA 缓冲中按 z 序软件合成后转 I420；仅当存在无法精确合成的层（未曾见过全帧尺寸的子矩形 source crop、非 RGBA/大小不匹配的 gralloc buffer、`SIDEBAND` 等）时整帧回退 `CLIENT`（SwiftShader），并将首个失败图层与原因限频写入 logcat 与 `dumpsys` 诊断（`fallback_reasons`/`last_fallback`）。`seq` 递增后通过 Unix datagram 唤醒 Agent。
 - **触控与按键注入**：浏览器 pointer 事件 → 6 字节小端二进制 DataChannel（`u8 type(0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y`）→ Agent 写入 `/dev/uinput`，支持 `CLOUDPHONE_ADB_TOUCH`（默认 `0` 关闭 ADB 注入以避免与 `uinput` 叠加产生二次触发；`1` 仅在 `uinput` 不可用时回退；`2` 始终双发）。
 - **宿主机 systemd Agent**：默认运行在宿主机，通过 `./data/redroid1:/data` 与容器共享 `hwc_fb.shm` 和 `hwc_notify.sock`。
 
@@ -84,7 +84,7 @@ export REDROID_WIDTH=720 REDROID_HEIGHT=1280 REDROID_DPI=240 REDROID_FPS=25 CLOU
 sudo bash scripts/deploy_all.sh
 ```
 
-> 注意：调整分辨率后需重新运行 `bash deploy/optimize_host.sh` 以按新分辨率预创建 `hwc_fb.shm`，并重建/重启 `redroid1` 与 `cloudphone-agent.service`。
+> 注意：`deploy/optimize_host.sh` 会自动读取已有的 `deploy/.env` 与 `/etc/cloudphone/agent.env`，并将 `REDROID_WIDTH`/`REDROID_HEIGHT`/`REDROID_DPI`/`REDROID_FPS` 持久化写入 `deploy/.env`，确保后续直接执行 `cd deploy && docker compose up -d --build` 时容器分辨率始终与 Agent 一致。如需变更分辨率，传入新环境变量重新运行 `bash deploy/optimize_host.sh` 并重建 `redroid1` 即可。
 
 ```bash
 # 1) 上传项目到 VPS（本地执行）
