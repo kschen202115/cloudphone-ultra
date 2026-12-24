@@ -2,63 +2,293 @@
 <html lang="zh">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>CloudPhone Ultra (WebRTC + DataChannel)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>CloudPhone Ultra</title>
   <style>
-    :root { color-scheme: dark; }
-    * { box-sizing: border-box; }
-    body {
-      background: #111; color: #eee; margin: 0; padding: 16px;
-      display: flex; flex-direction: column; align-items: center; gap: 10px;
+    :root {
+      color-scheme: dark;
+      --bg: #0d0d0f;
+      --panel: #17171b;
+      --border: #2c2c34;
+      --btn: #23232a;
+      --btn-active: #34343f;
+      --text: #eee;
+      --muted: #9a9aa6;
+      --accent: #6eb5ff;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      width: 100%; height: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      overscroll-behavior: none;
+      background: var(--bg);
+      color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
     }
-    h1 { font-size: 15px; font-weight: 500; margin: 0; color: #bbb; }
-    video {
-      width: 360px; height: 640px; max-height: 72vh; background: #000;
-      border: 1px solid #333; border-radius: 6px; cursor: pointer;
-      touch-action: none; user-select: none; -webkit-user-select: none;
-      object-fit: contain;
+    body {
+      display: flex;
+      flex-direction: column;
+      padding:
+        max(8px, env(safe-area-inset-top))
+        max(8px, env(safe-area-inset-right))
+        max(8px, env(safe-area-inset-bottom))
+        max(8px, env(safe-area-inset-left));
+      gap: 8px;
     }
-    .bar { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
-    .auth-row { display: flex; gap: 8px; align-items: center; justify-content: center; flex-wrap: wrap; }
+
+    .topbar {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 4px;
+      min-height: 24px;
+    }
+    .title {
+      font-size: 13px;
+      font-weight: 500;
+      color: #ccc;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #status {
+      font-size: 12px;
+      color: var(--accent);
+      text-align: right;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 55%;
+    }
+
+    .auth-row {
+      flex: 0 0 auto;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      max-width: 440px;
+      margin: 0 auto;
+    }
+    .auth-row.hidden { display: none; }
     input[type="password"] {
-      padding: 6px 10px; border-radius: 6px; border: 1px solid #444;
-      background: #1a1a1a; color: #eee; font-size: 13px; width: 220px;
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
     }
+    input[type="password"]:focus { border-color: var(--accent); }
+
+    .main {
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .stage {
+      flex: 1 1 auto;
+      min-height: 0;
+      min-width: 0;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .video-wrap {
+      position: relative;
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .video-wrap video {
+      flex: 0 0 auto;
+      display: block;
+      background: #000;
+      pointer-events: none;
+      user-select: none;
+      -webkit-user-select: none;
+      object-fit: fill;
+      transform-origin: center center;
+    }
+
+    .controls {
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+    }
+    .bar {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+      width: 100%;
+      max-width: 560px;
+    }
+    .vol-bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      max-width: 560px;
+    }
+    .vol-bar label {
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .vol-bar input[type="range"] {
+      flex: 0 1 150px;
+      min-width: 80px;
+      accent-color: var(--accent);
+    }
+    #vol-label {
+      font-size: 12px;
+      color: var(--muted);
+      min-width: 34px;
+      text-align: right;
+    }
+
     button {
-      padding: 7px 14px; cursor: pointer; border-radius: 6px;
-      border: 1px solid #444; background: #222; color: #eee; font-size: 14px;
+      padding: 8px 12px;
+      min-height: 36px;
+      cursor: pointer;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--btn);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1;
+      white-space: nowrap;
+      touch-action: manipulation;
+      user-select: none;
+      -webkit-user-select: none;
     }
-    button:active { background: #333; }
-    #status { font-size: 12px; color: #9ad; min-height: 16px; text-align: center; max-width: 360px; }
-    .hint { font-size: 11px; color: #666; text-align: center; max-width: 380px; line-height: 1.5; }
+    button:active { background: var(--btn-active); }
+    button.primary {
+      background: #1f4e8c;
+      border-color: #2f6ab5;
+    }
+    button.primary:active { background: #2961aa; }
+
+    /* Mobile portrait optimization */
+    @media (max-width: 600px) {
+      .bar {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 6px;
+      }
+      .bar button {
+        padding: 8px 4px;
+        font-size: 12px;
+        min-height: 38px;
+      }
+      .vol-bar {
+        gap: 6px;
+      }
+      .vol-bar input[type="range"] {
+        flex: 1 1 auto;
+      }
+    }
+
+    /* Mobile landscape optimization: move controls to side panel */
+    @media (orientation: landscape) and (max-height: 520px) {
+      body { gap: 4px; }
+      .topbar { min-height: 20px; }
+      .main {
+        flex-direction: row;
+        align-items: stretch;
+        gap: 8px;
+      }
+      .controls {
+        width: 148px;
+        justify-content: center;
+        overflow-y: auto;
+        padding: 2px 0;
+      }
+      .bar {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 5px;
+      }
+      .bar button {
+        padding: 7px 4px;
+        font-size: 12px;
+        min-height: 34px;
+      }
+      .vol-bar {
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .vol-bar input[type="range"] {
+        flex: 1 1 100%;
+        width: 100%;
+      }
+    }
   </style>
 </head>
 <body>
-  <h1>CloudPhone Ultra · <span id="spec-label">720×1280 @ 25fps</span></h1>
-  <video id="screen" autoplay playsinline muted></video>
-  <div id="status">未连接</div>
-  <div class="auth-row">
+  <div class="topbar">
+    <div class="title">CloudPhone · <span id="spec-label">720×1280 @ 25fps</span></div>
+    <div id="status">未连接</div>
+  </div>
+
+  <div class="auth-row" id="auth-row">
     <input id="turn-pass" type="password" placeholder="输入 TURN 密码解锁连接" autocomplete="current-password">
-    <button id="btn-unlock" type="button">连接</button>
+    <button id="btn-unlock" class="primary" type="button">连接</button>
   </div>
-  <div class="bar">
-    <button id="btn-back" type="button">返回</button>
-    <button id="btn-home" type="button">主页</button>
-    <button id="btn-recents" type="button">多任务</button>
-    <button id="btn-vol-down" type="button">音量-</button>
-    <button id="btn-vol-up" type="button">音量+</button>
-    <button id="btn-mute" type="button">静音</button>
-    <button id="btn-reconnect" type="button">重新连接</button>
-  </div>
-  <div class="bar">
-    <label for="vol-slider" style="font-size:12px;color:#aaa;">本地音量</label>
-    <input id="vol-slider" type="range" min="0" max="100" value="100" style="width:140px;">
-    <span id="vol-label" style="font-size:12px;color:#aaa;min-width:36px;">100%</span>
-  </div>
-  <div class="hint">
-    页面由 cloudphone_agent 直接提供时无需修改；若单独打开本文件，请确认脚本内嵌的
-    TURN 地址/密码与 VPS 上的 turnserver.conf 一致。
+
+  <div class="main">
+    <div class="stage" id="stage">
+      <div class="video-wrap" id="video-wrap">
+        <video id="screen" autoplay playsinline muted></video>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="bar">
+        <button id="btn-back" type="button">返回</button>
+        <button id="btn-home" type="button">主页</button>
+        <button id="btn-recents" type="button">多任务</button>
+        <button id="btn-rotate" type="button">旋转 0°</button>
+        <button id="btn-vol-down" type="button">音量-</button>
+        <button id="btn-vol-up" type="button">音量+</button>
+        <button id="btn-mute" type="button">静音</button>
+        <button id="btn-reconnect" type="button">重连</button>
+      </div>
+      <div class="vol-bar">
+        <label for="vol-slider">本地音量</label>
+        <input id="vol-slider" type="range" min="0" max="100" value="100">
+        <span id="vol-label">100%</span>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -70,31 +300,31 @@
     //   CLOUDPHONE_FPS / CLOUDPHONE_BITRATE
     // ---------------------------------------------------------------------
     const CONFIG = {
-      FALLBACK_HOST: "82.70.224.161",   // used only when opened via file://
-      SIGNAL_PORT: 8080,
       TURN_PORT: 3478,
       TURN_USER: "webrtcuser",
-      TURN_PASS: "CpUltra_Turn_7f3K9xQ2",
       STUN: "stun:stun.l.google.com:19302",
       W: 720,
       H: 1280,
       ICE_GATHER_TIMEOUT_MS: 3500
     };
 
-    const PAGE_HOST = (location.hostname && location.hostname !== "localhost")
-      ? location.hostname : CONFIG.FALLBACK_HOST;
-    // When served by the agent itself, use same-origin (works behind any proxy
-    // or HTTPS domain); when opened from disk, talk to the VPS directly.
-    const SIGNAL_BASE = (location.protocol === "http:" || location.protocol === "https:")
-      ? location.origin
-      : `http://${PAGE_HOST}:${CONFIG.SIGNAL_PORT}`;
+    const PAGE_HOST = location.hostname;
+    const SIGNAL_BASE = location.origin;
 
+    const stage = document.getElementById("stage");
+    const videoWrap = document.getElementById("video-wrap");
     const video = document.getElementById("screen");
     const statusEl = document.getElementById("status");
     const specLabelEl = document.getElementById("spec-label");
+    const authRow = document.getElementById("auth-row");
     const passInput = document.getElementById("turn-pass");
     const unlockBtn = document.getElementById("btn-unlock");
+    const btnRotate = document.getElementById("btn-rotate");
+
     let W = CONFIG.W, H = CONFIG.H;
+    let rotation = Number(localStorage.getItem("cloudphone_rotation")) || 0;
+    if (![0, 90, 180, 270].includes(rotation)) rotation = 0;
+
     let turnPassword = sessionStorage.getItem("cloudphone_turn_pass") || "";
     if (passInput && turnPassword) passInput.value = turnPassword;
 
@@ -103,6 +333,56 @@
     let currentSession = 0;
 
     function setStatus(text) { statusEl.textContent = text; }
+
+    function setAuthVisible(visible) {
+      authRow.classList.toggle("hidden", !visible);
+      updateLayout();
+    }
+
+    // ---------------------------------------------------------------------
+    // Frontend-only screen rotation & responsive stage layout
+    // ---------------------------------------------------------------------
+    function updateLayout() {
+      const vw = video.videoWidth || W;
+      const vh = video.videoHeight || H;
+      const swapped = rotation === 90 || rotation === 270;
+      const effW = swapped ? vh : vw;
+      const effH = swapped ? vw : vh;
+
+      const availW = Math.max(1, stage.clientWidth - 2);
+      const availH = Math.max(1, stage.clientHeight - 2);
+      const scale = Math.min(availW / effW, availH / effH);
+      const dispW = Math.max(1, Math.floor(effW * scale));
+      const dispH = Math.max(1, Math.floor(effH * scale));
+
+      videoWrap.style.width = `${dispW}px`;
+      videoWrap.style.height = `${dispH}px`;
+
+      if (swapped) {
+        video.style.width = `${dispH}px`;
+        video.style.height = `${dispW}px`;
+      } else {
+        video.style.width = `${dispW}px`;
+        video.style.height = `${dispH}px`;
+      }
+      video.style.transform = rotation ? `rotate(${rotation}deg)` : "";
+      btnRotate.textContent = `旋转 ${rotation}°`;
+    }
+
+    btnRotate.addEventListener("click", () => {
+      rotation = (rotation + 90) % 360;
+      try { localStorage.setItem("cloudphone_rotation", String(rotation)); } catch (e) {}
+      updateLayout();
+    });
+
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(updateLayout).observe(stage);
+    }
+    window.addEventListener("resize", updateLayout);
+    window.addEventListener("orientationchange", () => setTimeout(updateLayout, 100));
+    video.addEventListener("loadedmetadata", updateLayout);
+    video.addEventListener("resize", updateLayout);
+    updateLayout();
 
     // 6-byte binary TouchPacket (little-endian):
     //   u8 type (0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y
@@ -127,16 +407,16 @@
     function iceServers() {
       const list = [];
       if (CONFIG.STUN) list.push({ urls: CONFIG.STUN });
-      const host = PAGE_HOST;
-      const cred = turnPassword || CONFIG.TURN_PASS;
-      list.push({
-        urls: [
-          `turn:${host}:${CONFIG.TURN_PORT}?transport=udp`,
-          `turn:${host}:${CONFIG.TURN_PORT}?transport=tcp`
-        ],
-        username: CONFIG.TURN_USER,
-        credential: cred
-      });
+      if (PAGE_HOST) {
+        list.push({
+          urls: [
+            `turn:${PAGE_HOST}:${CONFIG.TURN_PORT}?transport=udp`,
+            `turn:${PAGE_HOST}:${CONFIG.TURN_PORT}?transport=tcp`
+          ],
+          username: CONFIG.TURN_USER,
+          credential: turnPassword
+        });
+      }
       return list;
     }
 
@@ -178,6 +458,7 @@
         const fps = j.fps || 25;
         W = w; H = h;
         if (specLabelEl) specLabelEl.textContent = `${w}×${h} @ ${fps}fps`;
+        updateLayout();
       } catch (e) {}
     }
 
@@ -186,6 +467,7 @@
       cleanupPeer();
       await syncSpecFromHealthz();
       if (!turnPassword) {
+        setAuthVisible(true);
         setStatus("请输入 TURN 密码后点击连接");
         return;
       }
@@ -214,6 +496,7 @@
         }
         if (e.track.kind === "audio") {
           video.muted = false;
+          applyVolume();
           setStatus("收到音视频流");
         } else {
           setStatus("收到视频流");
@@ -227,6 +510,7 @@
       dc = channel;
       channel.onopen = () => {
         if (session !== currentSession) return;
+        setAuthVisible(false);
         setStatus("已连接（视频 + 触控）");
       };
       channel.onclose = () => {
@@ -242,11 +526,13 @@
         if (session !== currentSession) return;
         const st = peer.connectionState;
         if (st === "connected") {
+          setAuthVisible(false);
           setStatus(dc && dc.readyState === "open" ? "已连接（视频 + 触控）" : "已连接，等待触控通道…");
         } else if (st === "disconnected") {
           setStatus("连接中断，尝试恢复…");
         } else if (st === "failed") {
-          setStatus("连接失败：请检查 8080/3478/49152-49200 端口与 TURN 配置");
+          setAuthVisible(true);
+          setStatus("连接失败：请检查端口与 TURN 配置");
         } else if (st === "closed") {
           setStatus("连接已关闭");
         } else if (st === "connecting") {
@@ -257,7 +543,8 @@
       peer.oniceconnectionstatechange = () => {
         if (session !== currentSession) return;
         if (peer.iceConnectionState === "failed") {
-          setStatus("ICE 失败：VPS 需放行 UDP 3478 与 49152-49200（或改用 TURN）");
+          setAuthVisible(true);
+          setStatus("ICE 失败：请检查 UDP 3478 与媒体端口");
         }
       };
 
@@ -284,6 +571,7 @@
         if (res.status === 401) {
           sessionStorage.removeItem("cloudphone_turn_pass");
           turnPassword = "";
+          setAuthVisible(true);
           setStatus("TURN 密码错误，请重新输入");
           return;
         }
@@ -294,12 +582,13 @@
       } catch (err) {
         if (session !== currentSession) return;
         console.error(err);
+        setAuthVisible(true);
         setStatus(`连接失败：${err && err.message ? err.message : err}`);
       }
     }
 
     // ---------------------------------------------------------------------
-    // Touch input
+    // Touch input (rotation-aware)
     // ---------------------------------------------------------------------
     let pressed = false;
     let activePointerId = null;
@@ -307,16 +596,24 @@
     let moveRaf = 0;
 
     function mapXY(e) {
-      const r = video.getBoundingClientRect();
-      const vw = video.videoWidth || W;
-      const vh = video.videoHeight || H;
-      // video uses object-fit: contain; compute the displayed content box.
-      const scale = Math.min(r.width / vw, r.height / vh);
-      const cw = vw * scale, ch = vh * scale;
-      const ox = r.left + (r.width - cw) / 2;
-      const oy = r.top + (r.height - ch) / 2;
-      const x = Math.round((e.clientX - ox) / cw * W);
-      const y = Math.round((e.clientY - oy) / ch * H);
+      const r = videoWrap.getBoundingClientRect();
+      const u = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      const v = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+
+      let ox = u, oy = v;
+      if (rotation === 90) {
+        ox = v;
+        oy = 1 - u;
+      } else if (rotation === 180) {
+        ox = 1 - u;
+        oy = 1 - v;
+      } else if (rotation === 270) {
+        ox = 1 - v;
+        oy = u;
+      }
+
+      const x = Math.round(ox * W);
+      const y = Math.round(oy * H);
       return [Math.max(0, Math.min(W - 1, x)), Math.max(0, Math.min(H - 1, y))];
     }
 
@@ -328,18 +625,18 @@
       sendTouch(1, 0, x, y);
     }
 
-    video.addEventListener("pointerdown", (e) => {
+    videoWrap.addEventListener("pointerdown", (e) => {
       if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;
       e.preventDefault();
       if (pressed) return;
       pressed = true;
       activePointerId = e.pointerId;
-      try { video.setPointerCapture(e.pointerId); } catch (err) {}
+      try { videoWrap.setPointerCapture(e.pointerId); } catch (err) {}
       const [x, y] = mapXY(e);
       sendTouch(0, 0, x, y);
     });
 
-    video.addEventListener("pointermove", (e) => {
+    videoWrap.addEventListener("pointermove", (e) => {
       if (!pressed || e.pointerId !== activePointerId) return;
       e.preventDefault();
       pendingMove = mapXY(e);
@@ -355,10 +652,10 @@
       sendTouch(2, 0, x, y);
     }
 
-    video.addEventListener("pointerup", releasePointer);
-    video.addEventListener("pointercancel", releasePointer);
-    video.addEventListener("lostpointercapture", releasePointer);
-    video.addEventListener("contextmenu", (e) => e.preventDefault());
+    videoWrap.addEventListener("pointerup", releasePointer);
+    videoWrap.addEventListener("pointercancel", releasePointer);
+    videoWrap.addEventListener("lostpointercapture", releasePointer);
+    videoWrap.addEventListener("contextmenu", (e) => e.preventDefault());
     window.addEventListener("blur", () => releasePointer(null));
     document.addEventListener("visibilitychange", () => { if (document.hidden) releasePointer(null); });
 
@@ -376,6 +673,7 @@
     document.getElementById("btn-recents").addEventListener("click", () => sendKey(580));
     document.getElementById("btn-vol-down").addEventListener("click", () => sendKey(114));
     document.getElementById("btn-vol-up").addEventListener("click", () => sendKey(115));
+
     const volSlider = document.getElementById("vol-slider");
     const volLabel = document.getElementById("vol-label");
     const btnMute = document.getElementById("btn-mute");
@@ -396,7 +694,13 @@
     applyVolume();
     document.getElementById("btn-reconnect").addEventListener("click", () => connect());
 
-    syncSpecFromHealthz().then(() => { if (turnPassword) connect(); else setStatus("请输入 TURN 密码后点击连接"); });
+    syncSpecFromHealthz().then(() => {
+      if (turnPassword) connect();
+      else {
+        setAuthVisible(true);
+        setStatus("请输入 TURN 密码后点击连接");
+      }
+    });
   </script>
 </body>
 </html>
