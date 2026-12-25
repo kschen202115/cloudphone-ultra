@@ -45,8 +45,8 @@ namespace gles {
 // -----------------------------------------------------------------------------
 class GlesStateTracker {
 public:
-    static constexpr size_t kMaxContextLogBytes = 512 * 1024 * 1024;  // 512 MiB total cap
-    static constexpr size_t kMaxBulkBlobBytes = 448 * 1024 * 1024;    // reserve 64 MiB for shaders/programs/buffers/FBOs
+    static constexpr size_t kMaxContextLogBytes = 2048ull * 1024 * 1024;  // 2 GiB total cap
+    static constexpr size_t kMaxBulkBlobBytes = 1792ull * 1024 * 1024;    // 1.75 GiB textures + 256 MiB reserved for shaders/programs/buffers/FBOs
 
     // Walk a raw (uncompressed) command stream batch and retain ONLY persistent
     // resource creation/upload commands while dropping transient per-frame
@@ -734,7 +734,7 @@ private:
         while (c.rx_buf.size() >= sizeof(GlesMsgHeader)) {
             GlesMsgHeader hdr{};
             std::memcpy(&hdr, c.rx_buf.data(), sizeof(hdr));
-            if (hdr.magic != kGlesMagic || hdr.payload_bytes > 64 * 1024 * 1024) {
+            if (hdr.magic != kGlesMagic || hdr.payload_bytes > 256 * 1024 * 1024) {
                 c.rx_buf.clear();
                 return;
             }
