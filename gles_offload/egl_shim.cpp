@@ -648,6 +648,219 @@ EGL_EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint f
     return EGL_CONDITION_SATISFIED_KHR;
 }
 
+// ---- EGL 1.5 & Android extension passthroughs required by libhwui / SurfaceFlinger ----
+EGL_EXPORT EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig config,
+                                                     void* native_window,
+                                                     const EGLAttrib* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLConfig, void*, const EGLAttrib*)>(
+            "eglCreatePlatformWindowSurface");
+        return fn ? fn(dpy, config, native_window, attrib_list) : EGL_NO_SURFACE;
+    }
+    return eglCreateWindowSurface(dpy, config, reinterpret_cast<EGLNativeWindowType>(native_window), nullptr);
+}
+
+EGL_EXPORT EGLSurface eglCreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig config,
+                                                     void* native_pixmap,
+                                                     const EGLAttrib* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLConfig, void*, const EGLAttrib*)>(
+            "eglCreatePlatformPixmapSurface");
+        return fn ? fn(dpy, config, native_pixmap, attrib_list) : EGL_NO_SURFACE;
+    }
+    (void)dpy; (void)config; (void)native_pixmap; (void)attrib_list;
+    return EGL_NO_SURFACE;
+}
+
+EGL_EXPORT EGLSurface eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig config,
+                                             EGLNativePixmapType pixmap, const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLConfig, EGLNativePixmapType, const EGLint*)>(
+            "eglCreatePixmapSurface");
+        return fn ? fn(dpy, config, pixmap, attrib_list) : EGL_NO_SURFACE;
+    }
+    (void)dpy; (void)config; (void)pixmap; (void)attrib_list;
+    return EGL_NO_SURFACE;
+}
+
+EGL_EXPORT EGLSurface eglCreatePbufferFromClientBuffer(EGLDisplay dpy, EGLenum buftype,
+                                                       EGLClientBuffer buffer, EGLConfig config,
+                                                       const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLenum, EGLClientBuffer, EGLConfig, const EGLint*)>(
+            "eglCreatePbufferFromClientBuffer");
+        return fn ? fn(dpy, buftype, buffer, config, attrib_list) : EGL_NO_SURFACE;
+    }
+    (void)dpy; (void)buftype; (void)buffer; (void)config; (void)attrib_list;
+    return EGL_NO_SURFACE;
+}
+
+EGL_EXPORT EGLBoolean eglCopyBuffers(EGLDisplay dpy, EGLSurface surface, EGLNativePixmapType target) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLNativePixmapType)>("eglCopyBuffers");
+        return fn ? fn(dpy, surface, target) : EGL_FALSE;
+    }
+    (void)dpy; (void)surface; (void)target;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglBindTexImage(EGLDisplay dpy, EGLSurface surface, EGLint buffer) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint)>("eglBindTexImage");
+        return fn ? fn(dpy, surface, buffer) : EGL_FALSE;
+    }
+    (void)dpy; (void)surface; (void)buffer;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglReleaseTexImage(EGLDisplay dpy, EGLSurface surface, EGLint buffer) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint)>("eglReleaseTexImage");
+        return fn ? fn(dpy, surface, buffer) : EGL_FALSE;
+    }
+    (void)dpy; (void)surface; (void)buffer;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLSync eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSync (*)(EGLDisplay, EGLenum, const EGLAttrib*)>("eglCreateSync");
+        return fn ? fn(dpy, type, attrib_list) : EGL_NO_SYNC;
+    }
+    (void)dpy; (void)type; (void)attrib_list;
+    return reinterpret_cast<EGLSync>(0x3001);
+}
+
+EGL_EXPORT EGLBoolean eglDestroySync(EGLDisplay dpy, EGLSync sync) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSync)>("eglDestroySync");
+        return fn ? fn(dpy, sync) : EGL_TRUE;
+    }
+    (void)dpy; (void)sync;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLint eglClientWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags, EGLTime timeout) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLint (*)(EGLDisplay, EGLSync, EGLint, EGLTime)>("eglClientWaitSync");
+        return fn ? fn(dpy, sync, flags, timeout) : EGL_CONDITION_SATISFIED;
+    }
+    (void)dpy; (void)sync; (void)flags; (void)timeout;
+    return EGL_CONDITION_SATISFIED;
+}
+
+EGL_EXPORT EGLBoolean eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSync, EGLint)>("eglWaitSync");
+        return fn ? fn(dpy, sync, flags) : EGL_TRUE;
+    }
+    (void)dpy; (void)sync; (void)flags;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLint eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLint (*)(EGLDisplay, EGLSyncKHR, EGLint)>("eglWaitSyncKHR");
+        return fn ? fn(dpy, sync, flags) : EGL_TRUE;
+    }
+    (void)dpy; (void)sync; (void)flags;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglSignalSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLenum mode) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSyncKHR, EGLenum)>("eglSignalSyncKHR");
+        return fn ? fn(dpy, sync, mode) : EGL_TRUE;
+    }
+    (void)dpy; (void)sync; (void)mode;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attribute, EGLAttrib* value) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSync, EGLint, EGLAttrib*)>("eglGetSyncAttrib");
+        return fn ? fn(dpy, sync, attribute, value) : EGL_FALSE;
+    }
+    (void)dpy; (void)sync; (void)attribute;
+    if (value) *value = EGL_SIGNALED;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint attribute, EGLint* value) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSyncKHR, EGLint, EGLint*)>("eglGetSyncAttribKHR");
+        return fn ? fn(dpy, sync, attribute, value) : EGL_FALSE;
+    }
+    (void)dpy; (void)sync; (void)attribute;
+    if (value) *value = EGL_SIGNALED_KHR;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLImage eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target,
+                                   EGLClientBuffer buffer, const EGLAttrib* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLImage (*)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLAttrib*)>("eglCreateImage");
+        return fn ? fn(dpy, ctx, target, buffer, attrib_list) : EGL_NO_IMAGE;
+    }
+    (void)dpy; (void)ctx; (void)target; (void)buffer; (void)attrib_list;
+    return EGL_NO_IMAGE;
+}
+
+EGL_EXPORT EGLBoolean eglDestroyImage(EGLDisplay dpy, EGLImage image) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLImage)>("eglDestroyImage");
+        return fn ? fn(dpy, image) : EGL_TRUE;
+    }
+    (void)dpy; (void)image;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target,
+                                         EGLClientBuffer buffer, const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLImageKHR (*)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint*)>("eglCreateImageKHR");
+        return fn ? fn(dpy, ctx, target, buffer, attrib_list) : EGL_NO_IMAGE_KHR;
+    }
+    (void)dpy; (void)ctx; (void)target; (void)buffer; (void)attrib_list;
+    return EGL_NO_IMAGE_KHR;
+}
+
+EGL_EXPORT EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLImageKHR)>("eglDestroyImageKHR");
+        return fn ? fn(dpy, image) : EGL_TRUE;
+    }
+    (void)dpy; (void)image;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLint eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLint (*)(EGLDisplay, EGLSyncKHR)>("eglDupNativeFenceFDANDROID");
+        return fn ? fn(dpy, sync) : EGL_NO_NATIVE_FENCE_FD_ANDROID;
+    }
+    (void)dpy; (void)sync;
+    return EGL_NO_NATIVE_FENCE_FD_ANDROID;
+}
+
+EGL_EXPORT EGLClientBuffer eglGetNativeClientBufferANDROID(const struct AHardwareBuffer* buffer) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLClientBuffer (*)(const struct AHardwareBuffer*)>("eglGetNativeClientBufferANDROID");
+        return fn ? fn(buffer) : nullptr;
+    }
+    (void)buffer;
+    return nullptr;
+}
+
+EGL_EXPORT void eglSetBlobCacheFuncsANDROID(EGLDisplay dpy, EGLSetBlobFuncANDROID set,
+                                            EGLGetBlobFuncANDROID get) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<void (*)(EGLDisplay, EGLSetBlobFuncANDROID, EGLGetBlobFuncANDROID)>("eglSetBlobCacheFuncsANDROID");
+        if (fn) fn(dpy, set, get);
+    }
+    (void)dpy; (void)set; (void)get;
+}
+
 EGL_EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* procname) {
     if (!procname) return nullptr;
     if (!gles::isProcessOffloaded()) {

@@ -104,20 +104,31 @@ bool evaluateOffloadPolicy(const std::string& proc) {
 }
 
 struct RuntimeSingleton {
-    std::string proc_name;
+    std::mutex mu;
+    pid_t cached_pid = -1;
+    std::string proc_name = "unknown";
     bool offload = false;
     GlesTransport transport;
     std::atomic<uint32_t> next_ctx_id{1};
 
-    RuntimeSingleton() {
+    void ensureCurrentPid() {
+        pid_t cur = ::getpid();
+        if (cur == cached_pid) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (cur == cached_pid) return;
+        // Re-evaluate after zygote fork: close any inherited socket and check new cmdline
+        transport.closeSock();
         proc_name = readProcName();
         offload = evaluateOffloadPolicy(proc_name);
-        CORE_LOGI("init proc=%s mode=%s", proc_name.c_str(), offload ? "WEBGL2_OFFLOAD" : "SYSTEM_PASSTHROUGH");
+        cached_pid = cur;
+        CORE_LOGI("init pid=%d proc=%s mode=%s", static_cast<int>(cur), proc_name.c_str(),
+                  offload ? "WEBGL2_OFFLOAD" : "SYSTEM_PASSTHROUGH");
     }
 };
 
 RuntimeSingleton& runtime() {
     static RuntimeSingleton inst;
+    inst.ensureCurrentPid();
     return inst;
 }
 
