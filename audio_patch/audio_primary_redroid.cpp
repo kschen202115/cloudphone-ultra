@@ -3,6 +3,8 @@
 // Sends non-blocking PCM datagrams to /data/local/tmp/audio_pcm.sock
 // without performing resampling or Opus encoding inside audioserver.
 
+#define LOG_TAG "audio_primary_redroid"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <hardware/audio.h>
@@ -21,8 +23,6 @@
 #include <vector>
 
 #include "audio_tap_protocol.h"
-
-#define LOG_TAG "audio_primary_redroid"
 
 namespace {
 
@@ -328,7 +328,7 @@ int DevOpenOutputStream(audio_hw_device* dev, audio_io_handle_t handle, audio_de
         config->sample_rate = out->sample_rate;
         config->channel_mask = out->channel_mask;
         config->format = out->format;
-        config->frame_size = audio_stream_out_frame_size(&out->stream);
+        (void)audio_stream_out_frame_size(&out->stream);
     }
     *stream_out = &out->stream;
     ALOGI("opened output stream: rate=%u ch_mask=0x%x fmt=0x%x", out->sample_rate, out->channel_mask, out->format);
@@ -375,7 +375,7 @@ extern "C" __attribute__((visibility("default"))) audio_module HMI = {
     .common = {
         .tag = HARDWARE_MODULE_TAG,
         .module_api_version = AUDIO_MODULE_API_VERSION_0_1,
-        .hal_api_version = HARDWARE_HAL_API_VERSION_0_0,
+        .hal_api_version = 0,
         .id = AUDIO_HARDWARE_MODULE_ID_PRIMARY,
         .name = "CloudPhone Redroid Audio Tap HAL",
         .author = "cloudphone-ultra",
