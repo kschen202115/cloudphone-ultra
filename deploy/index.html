@@ -1117,11 +1117,13 @@
             }
             case 83: {
               const t = u32(), idx = u32(), id = u32();
+              this.boundBufs.set(t, id);
               let handle = null;
               if (id) {
                 let rec = this.buffers.get(id);
                 if (!rec) { rec = { vbo: null, ibo: null, shadow: null, usage: 0x88E4, vboDirty: false, iboDirty: false }; this.buffers.set(id, rec); }
-                if (!rec.vbo) { rec.vbo = gl.createBuffer(); if (rec.shadow) { gl.bindBuffer(t, rec.vbo); gl.bufferData(t, rec.shadow, rec.usage); } }
+                if (!rec.vbo) { rec.vbo = gl.createBuffer(); rec.vboDirty = !!rec.shadow; }
+                if (rec.vboDirty && rec.shadow) { gl.bindBuffer(t, rec.vbo); gl.bufferData(t, rec.shadow, rec.usage); rec.vboDirty = false; }
                 handle = rec.vbo;
               }
               gl.bindBufferBase(t, idx, handle);
@@ -1129,11 +1131,13 @@
             }
             case 84: {
               const t = u32(), idx = u32(), id = u32(), off = u32(), sz = u32();
+              this.boundBufs.set(t, id);
               let handle = null;
               if (id) {
                 let rec = this.buffers.get(id);
                 if (!rec) { rec = { vbo: null, ibo: null, shadow: null, usage: 0x88E4, vboDirty: false, iboDirty: false }; this.buffers.set(id, rec); }
-                if (!rec.vbo) { rec.vbo = gl.createBuffer(); if (rec.shadow) { gl.bindBuffer(t, rec.vbo); gl.bufferData(t, rec.shadow, rec.usage); } }
+                if (!rec.vbo) { rec.vbo = gl.createBuffer(); rec.vboDirty = !!rec.shadow; }
+                if (rec.vboDirty && rec.shadow) { gl.bindBuffer(t, rec.vbo); gl.bufferData(t, rec.shadow, rec.usage); rec.vboDirty = false; }
                 handle = rec.vbo;
               }
               gl.bindBufferRange(t, idx, handle, off, sz);
@@ -1300,8 +1304,42 @@
                   const pr = gl.getParameter(gl.CURRENT_PROGRAM);
                   const ebo = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
                   const eboSz = ebo ? gl.getBufferParameter(gl.ELEMENT_ARRAY_BUFFER, gl.BUFFER_SIZE) : -1;
-                  const fb = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-                  this.stats.drawDiag = `D221:${de} pr=${!!pr}(${this.curProgId}) ebo=${eboSz} fb=${fb} c=${c} ty=${ty} off=${off} cli=${isClientIdx} vao=${this.curVaoId}`;
+                  const att = [];
+                  for (let i = 0; i < 8; i++) {
+                    if (gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_ENABLED)) {
+                      const vb = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+                      const sz = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_SIZE);
+                      const st = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_STRIDE);
+                      const off2 = gl.getVertexAttribOffset(i, gl.VERTEX_ATTRIB_ARRAY_POINTER);
+                      const isInt = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_INTEGER);
+                      let vbsz = -1;
+                      if (vb) {
+                        const prev = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+                        gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+                        vbsz = gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE);
+                        gl.bindBuffer(gl.ARRAY_BUFFER, prev);
+                      }
+                      att.push(`a${i}:sz${sz}/st${st}/o${off2}/vb${vbsz}${isInt?"I":""}`);
+                    }
+                  }
+                  const nb = pr ? gl.getProgramParameter(pr, gl.ACTIVE_UNIFORM_BLOCKS) : 0;
+                  const ubos = [];
+                  for (let i = 0; i < nb; i++) {
+                    const nm = gl.getActiveUniformBlockName(pr, i);
+                    const bp = gl.getActiveUniformBlockParameter(pr, i, gl.UNIFORM_BLOCK_BINDING);
+                    const req = gl.getActiveUniformBlockParameter(pr, i, gl.UNIFORM_BLOCK_DATA_SIZE);
+                    const ub = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, bp);
+                    const usz = gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, bp);
+                    ubos.push(`${nm}@${bp}:${!!ub}/${usz}<${req}`);
+                  }
+                  const eboId = this.vaoEbo.get(this.curVaoId) || 0;
+                  const eboRec = eboId ? this.buffers.get(eboId) : null;
+                  let idx0 = "";
+                  if (eboRec && eboRec.shadow && eboRec.shadow.byteLength >= off + 12) {
+                    const u16v = new Uint16Array(eboRec.shadow.buffer, eboRec.shadow.byteOffset + off, 6);
+                    idx0 = `idx=${Array.from(u16v).join(",")}`;
+                  }
+                  this.stats.drawDiag = `D221:${de} pr=${this.curProgId} nb=${nb}[${ubos.join(" ")}] ${idx0} fbo=${this.curDrawFbo}`;
                   this.stats.lastErr = this.stats.drawDiag;
                 }
               }

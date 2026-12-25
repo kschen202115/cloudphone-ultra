@@ -666,11 +666,131 @@ GL_EXPORT void glUniformBlockBinding(GLuint program, GLuint uniformBlockIndex,
                      program, uniformBlockIndex, uniformBlockBinding)
     auto* ctx = gles::getCurrentContext();
     if (!ctx) return;
+    {
+        std::lock_guard<std::mutex> lk(ctx->share->mu);
+        auto it = ctx->share->programs.find(program);
+        if (it != ctx->share->programs.end() &&
+            uniformBlockIndex < it->second.reflected.uniform_blocks.size()) {
+            it->second.reflected.uniform_blocks[uniformBlockIndex].binding = uniformBlockBinding;
+        }
+    }
     gles::CmdWriter cw(ctx->cmd_buf);
     cw.op(gles::OP_UNIFORM_BLOCK_BINDING);
     cw.u32(program);
     cw.u32(uniformBlockIndex);
     cw.u32(uniformBlockBinding);
+}
+
+GL_EXPORT void glGetActiveUniformBlockName(GLuint program, GLuint uniformBlockIndex,
+                                           GLsizei bufSize, GLsizei* length,
+                                           GLchar* uniformBlockName) {
+    PASSTHROUGH_VOID(glGetActiveUniformBlockName,
+                     (GLuint, GLuint, GLsizei, GLsizei*, GLchar*),
+                     program, uniformBlockIndex, bufSize, length, uniformBlockName)
+    auto* ctx = gles::getCurrentContext();
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(ctx->share->mu);
+    auto it = ctx->share->programs.find(program);
+    if (it == ctx->share->programs.end() ||
+        uniformBlockIndex >= it->second.reflected.uniform_blocks.size()) {
+        if (length) *length = 0;
+        if (uniformBlockName && bufSize > 0) uniformBlockName[0] = '\0';
+        return;
+    }
+    const std::string& nm = it->second.reflected.uniform_blocks[uniformBlockIndex].name;
+    GLsizei cp = (bufSize > 0) ? std::min<GLsizei>(bufSize - 1, static_cast<GLsizei>(nm.size())) : 0;
+    if (uniformBlockName && bufSize > 0) {
+        std::memcpy(uniformBlockName, nm.data(), static_cast<size_t>(cp));
+        uniformBlockName[cp] = '\0';
+    }
+    if (length) *length = cp;
+}
+
+GL_EXPORT void glGetActiveUniformBlockiv(GLuint program, GLuint uniformBlockIndex,
+                                         GLenum pname, GLint* params) {
+    PASSTHROUGH_VOID(glGetActiveUniformBlockiv, (GLuint, GLuint, GLenum, GLint*),
+                     program, uniformBlockIndex, pname, params)
+    if (!params) return;
+    auto* ctx = gles::getCurrentContext();
+    if (!ctx) { *params = 0; return; }
+    std::lock_guard<std::mutex> lk(ctx->share->mu);
+    auto it = ctx->share->programs.find(program);
+    if (it == ctx->share->programs.end() ||
+        uniformBlockIndex >= it->second.reflected.uniform_blocks.size()) {
+        *params = 0;
+        return;
+    }
+    const auto& blk = it->second.reflected.uniform_blocks[uniformBlockIndex];
+    switch (pname) {
+        case GL_UNIFORM_BLOCK_BINDING: *params = static_cast<GLint>(blk.binding); break;
+        case GL_UNIFORM_BLOCK_DATA_SIZE: *params = blk.data_size; break;
+        case GL_UNIFORM_BLOCK_NAME_LENGTH: *params = static_cast<GLint>(blk.name.size() + 1); break;
+        case GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS:
+            *params = static_cast<GLint>(blk.active_uniform_indices.size());
+            break;
+        case GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES:
+            for (size_t i = 0; i < blk.active_uniform_indices.size(); ++i) {
+                params[i] = blk.active_uniform_indices[i];
+            }
+            break;
+        case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: *params = blk.ref_vert ? GL_TRUE : GL_FALSE; break;
+        case GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: *params = blk.ref_frag ? GL_TRUE : GL_FALSE; break;
+        default: *params = 0; break;
+    }
+}
+
+GL_EXPORT void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount,
+                                     const GLuint* uniformIndices, GLenum pname, GLint* params) {
+    PASSTHROUGH_VOID(glGetActiveUniformsiv,
+                     (GLuint, GLsizei, const GLuint*, GLenum, GLint*),
+                     program, uniformCount, uniformIndices, pname, params)
+    if (!uniformIndices || !params || uniformCount <= 0) return;
+    auto* ctx = gles::getCurrentContext();
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(ctx->share->mu);
+    auto it = ctx->share->programs.find(program);
+    if (it == ctx->share->programs.end()) return;
+    const auto& us = it->second.reflected.uniforms;
+    for (GLsizei i = 0; i < uniformCount; ++i) {
+        GLuint idx = uniformIndices[i];
+        if (idx >= us.size()) { params[i] = -1; continue; }
+        const auto& u = us[idx];
+        switch (pname) {
+            case GL_UNIFORM_TYPE: params[i] = static_cast<GLint>(u.gl_type); break;
+            case GL_UNIFORM_SIZE: params[i] = u.array_size; break;
+            case GL_UNIFORM_NAME_LENGTH: params[i] = static_cast<GLint>(u.name.size() + 1); break;
+            case GL_UNIFORM_BLOCK_INDEX: params[i] = u.block_index; break;
+            case GL_UNIFORM_OFFSET: params[i] = u.offset; break;
+            case GL_UNIFORM_ARRAY_STRIDE: params[i] = u.array_stride; break;
+            case GL_UNIFORM_MATRIX_STRIDE: params[i] = u.matrix_stride; break;
+            case GL_UNIFORM_IS_ROW_MAJOR: params[i] = GL_FALSE; break;
+            default: params[i] = 0; break;
+        }
+    }
+}
+
+GL_EXPORT void glGetUniformIndices(GLuint program, GLsizei uniformCount,
+                                   const GLchar* const* uniformNames, GLuint* uniformIndices) {
+    PASSTHROUGH_VOID(glGetUniformIndices,
+                     (GLuint, GLsizei, const GLchar* const*, GLuint*),
+                     program, uniformCount, uniformNames, uniformIndices)
+    if (!uniformNames || !uniformIndices || uniformCount <= 0) return;
+    auto* ctx = gles::getCurrentContext();
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(ctx->share->mu);
+    auto it = ctx->share->programs.find(program);
+    for (GLsizei i = 0; i < uniformCount; ++i) {
+        uniformIndices[i] = GL_INVALID_INDEX;
+        if (it == ctx->share->programs.end() || !uniformNames[i]) continue;
+        std::string target(uniformNames[i]);
+        const auto& us = it->second.reflected.uniforms;
+        for (size_t j = 0; j < us.size(); ++j) {
+            if (us[j].name == target || us[j].name == target + "[0]") {
+                uniformIndices[i] = static_cast<GLuint>(j);
+                break;
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -932,16 +1052,26 @@ GL_EXPORT void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintp
     cw.u32(static_cast<uint32_t>(size));
 }
 
+static inline uint32_t boundBufferForTarget(gles::ContextState* ctx, GLenum target) {
+    switch (target) {
+        case GL_ARRAY_BUFFER: return ctx->array_buffer;
+        case GL_ELEMENT_ARRAY_BUFFER: return ctx->activeVao().element_array_buffer;
+        case GL_UNIFORM_BUFFER: return ctx->uniform_buffer;
+        case GL_COPY_READ_BUFFER: return ctx->copy_read_buffer;
+        case GL_COPY_WRITE_BUFFER: return ctx->copy_write_buffer;
+        case GL_PIXEL_UNPACK_BUFFER: return ctx->pixel_unpack_buffer;
+        case GL_PIXEL_PACK_BUFFER: return ctx->pixel_pack_buffer;
+        default: return 0;
+    }
+}
+
 GL_EXPORT void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length,
                                  GLbitfield access) {
     PASSTHROUGH_RET(void*, nullptr, glMapBufferRange, (GLenum, GLintptr, GLsizeiptr, GLbitfield),
                     target, offset, length, access)
     auto* ctx = gles::getCurrentContext();
     if (!ctx || length <= 0) return nullptr;
-    uint32_t bound_id = 0;
-    if (target == GL_ARRAY_BUFFER) bound_id = ctx->array_buffer;
-    else if (target == GL_ELEMENT_ARRAY_BUFFER) bound_id = ctx->activeVao().element_array_buffer;
-    else if (target == GL_UNIFORM_BUFFER) bound_id = ctx->uniform_buffer;
+    uint32_t bound_id = boundBufferForTarget(ctx, target);
     if (!bound_id) return nullptr;
     std::lock_guard<std::mutex> lk(ctx->share->mu);
     auto& bo = ctx->share->buffers[bound_id];
@@ -957,9 +1087,7 @@ GL_EXPORT void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeip
     PASSTHROUGH_VOID(glFlushMappedBufferRange, (GLenum, GLintptr, GLsizeiptr), target, offset, length)
     auto* ctx = gles::getCurrentContext();
     if (!ctx || length <= 0) return;
-    uint32_t bound_id = (target == GL_ARRAY_BUFFER) ? ctx->array_buffer
-                        : (target == GL_ELEMENT_ARRAY_BUFFER) ? ctx->activeVao().element_array_buffer
-                        : ctx->uniform_buffer;
+    uint32_t bound_id = boundBufferForTarget(ctx, target);
     std::lock_guard<std::mutex> lk(ctx->share->mu);
     auto it = ctx->share->buffers.find(bound_id);
     if (it == ctx->share->buffers.end() || !it->second.mapped) return;
@@ -977,9 +1105,7 @@ GL_EXPORT GLboolean glUnmapBuffer(GLenum target) {
     PASSTHROUGH_RET(GLboolean, GL_TRUE, glUnmapBuffer, (GLenum), target)
     auto* ctx = gles::getCurrentContext();
     if (!ctx) return GL_FALSE;
-    uint32_t bound_id = (target == GL_ARRAY_BUFFER) ? ctx->array_buffer
-                        : (target == GL_ELEMENT_ARRAY_BUFFER) ? ctx->activeVao().element_array_buffer
-                        : ctx->uniform_buffer;
+    uint32_t bound_id = boundBufferForTarget(ctx, target);
     std::lock_guard<std::mutex> lk(ctx->share->mu);
     auto it = ctx->share->buffers.find(bound_id);
     if (it == ctx->share->buffers.end() || !it->second.mapped) return GL_TRUE;

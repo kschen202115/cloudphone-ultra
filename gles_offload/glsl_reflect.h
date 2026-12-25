@@ -61,11 +61,20 @@ struct ReflectedVar {
     int32_t location = -1;
     uint32_t gl_type = gltype::kFloat;
     int32_t array_size = 1;  // >1 for arrays
+    int32_t block_index = -1;
+    int32_t offset = -1;
+    int32_t array_stride = -1;
+    int32_t matrix_stride = -1;
 };
 
 struct ReflectedBlock {
     std::string name;
     uint32_t block_index = 0;
+    uint32_t binding = 0;
+    int32_t data_size = 0;
+    bool ref_vert = false;
+    bool ref_frag = false;
+    std::vector<int32_t> active_uniform_indices;
 };
 
 struct ReflectedProgram {
@@ -226,6 +235,11 @@ struct StructField {
     int array_size = 1;
 };
 
+struct BlockDecl {
+    std::string name;
+    std::vector<StructField> fields;
+};
+
 struct ShaderDecls {
     std::vector<ReflectedVar> attribs;
     struct UniformDecl {
@@ -234,7 +248,7 @@ struct ShaderDecls {
         int array_size = 1;
     };
     std::vector<UniformDecl> uniforms;
-    std::vector<std::string> blocks;
+    std::vector<BlockDecl> blocks;
     std::unordered_map<std::string, std::vector<StructField>> structs;
 };
 
@@ -335,18 +349,38 @@ inline ShaderDecls parseShaderDecls(const std::string& raw_src, bool is_vertex) 
             std::string first = toks[i++];
             // Check for Uniform Block: `uniform BlockName { ... } [inst];`
             if (i < n && toks[i] == "{") {
-                out.blocks.push_back(first);
-                int depth = 0;
-                while (i < n) {
-                    if (toks[i] == "{") ++depth;
-                    else if (toks[i] == "}") {
-                        --depth;
-                        if (depth == 0) { ++i; break; }
+                ++i;  // skip '{'
+                BlockDecl bd;
+                bd.name = first;
+                int depth = 1;
+                while (i < n && depth > 0) {
+                    if (toks[i] == "{") { ++depth; ++i; continue; }
+                    if (toks[i] == "}") { --depth; ++i; continue; }
+                    if (depth > 1) { ++i; continue; }
+                    while (i < n && isQualifier(toks[i])) ++i;
+                    if (i >= n || toks[i] == "}") continue;
+                    // Skip optional layout(...) inside block
+                    if (toks[i] == "layout" && i + 1 < n && toks[i + 1] == "(") {
+                        i += 2;
+                        while (i < n && toks[i] != ")") ++i;
+                        if (i < n && toks[i] == ")") ++i;
+                        while (i < n && isQualifier(toks[i])) ++i;
+                        if (i >= n || toks[i] == "}") continue;
                     }
-                    ++i;
+                    std::string ftype = toks[i++];
+                    while (i < n && toks[i] != ";" && toks[i] != "}") {
+                        if (toks[i] == ",") { ++i; continue; }
+                        std::string fname = toks[i++];
+                        int arr = parseArrayDim(toks, i, defs);
+                        if (!fname.empty() && fname != ";") {
+                            bd.fields.push_back({ftype, fname, arr});
+                        }
+                    }
+                    if (i < n && toks[i] == ";") ++i;
                 }
                 while (i < n && toks[i] != ";") ++i;
                 if (i < n) ++i;
+                out.blocks.push_back(std::move(bd));
                 continue;
             }
             // Regular uniform declaration(s): `uniform type a, b[4];`
@@ -518,21 +552,77 @@ inline ReflectedProgram reflectProgram(
                               seen_uniforms);
     }
 
-    // 3. Assign uniform block indices
-    std::set<std::string> seen_blocks;
-    uint32_t next_block = 0;
-    for (const auto& b : vdecl.blocks) {
-        if (seen_blocks.insert(b).second) {
-            prog.block_index_map[b] = next_block;
-            prog.uniform_blocks.push_back({b, next_block++});
+    // 3. Assign uniform block indices and compute std140 layout for UBO queries
+    auto std140Layout = [](uint32_t gl_t, int arr, int& align, int& elem_size,
+                           int& arr_stride, int& mat_stride) {
+        align = 4; elem_size = 4; mat_stride = 0;
+        switch (gl_t) {
+            case gltype::kFloat: case gltype::kInt: case gltype::kUnsignedInt: case gltype::kBool:
+                align = 4; elem_size = 4; break;
+            case gltype::kFloatVec2: case gltype::kIntVec2: case gltype::kUnsignedIntVec2: case gltype::kBoolVec2:
+                align = 8; elem_size = 8; break;
+            case gltype::kFloatVec3: case gltype::kIntVec3: case gltype::kUnsignedIntVec3: case gltype::kBoolVec3:
+                align = 16; elem_size = 12; break;
+            case gltype::kFloatVec4: case gltype::kIntVec4: case gltype::kUnsignedIntVec4: case gltype::kBoolVec4:
+                align = 16; elem_size = 16; break;
+            case gltype::kFloatMat2:
+                align = 16; elem_size = 32; mat_stride = 16; break;
+            case gltype::kFloatMat3:
+                align = 16; elem_size = 48; mat_stride = 16; break;
+            case gltype::kFloatMat4:
+                align = 16; elem_size = 64; mat_stride = 16; break;
+            default:
+                align = 16; elem_size = 16; break;
         }
-    }
-    for (const auto& b : fdecl.blocks) {
-        if (seen_blocks.insert(b).second) {
-            prog.block_index_map[b] = next_block;
-            prog.uniform_blocks.push_back({b, next_block++});
+        if (arr > 1) {
+            align = 16;
+            arr_stride = (elem_size + 15) & ~15;
+        } else {
+            arr_stride = 0;
         }
-    }
+    };
+
+    auto addBlock = [&](const detail::BlockDecl& bd, bool is_vert) {
+        auto existing = prog.block_index_map.find(bd.name);
+        if (existing != prog.block_index_map.end()) {
+            auto& blk = prog.uniform_blocks[existing->second];
+            if (is_vert) blk.ref_vert = true;
+            else blk.ref_frag = true;
+            return;
+        }
+        const uint32_t bidx = static_cast<uint32_t>(prog.uniform_blocks.size());
+        prog.block_index_map[bd.name] = bidx;
+        ReflectedBlock blk;
+        blk.name = bd.name;
+        blk.block_index = bidx;
+        blk.ref_vert = is_vert;
+        blk.ref_frag = !is_vert;
+        int cur_off = 0;
+        for (const auto& f : bd.fields) {
+            uint32_t gl_t = detail::glslTypeToEnum(f.type);
+            int align = 16, elem_sz = 16, arr_stride = 0, mat_stride = 0;
+            std140Layout(gl_t, f.array_size, align, elem_sz, arr_stride, mat_stride);
+            cur_off = (cur_off + align - 1) & ~(align - 1);
+            ReflectedVar rv;
+            rv.name = (f.array_size > 1) ? (f.name + "[0]") : f.name;
+            rv.location = -1;  // UBO members do not have default-block locations
+            rv.gl_type = gl_t;
+            rv.array_size = f.array_size;
+            rv.block_index = static_cast<int32_t>(bidx);
+            rv.offset = cur_off;
+            rv.array_stride = arr_stride;
+            rv.matrix_stride = mat_stride;
+            int32_t uidx = static_cast<int32_t>(prog.uniforms.size());
+            prog.uniforms.push_back(std::move(rv));
+            blk.active_uniform_indices.push_back(uidx);
+            cur_off += (f.array_size > 1) ? (arr_stride * f.array_size) : elem_sz;
+        }
+        blk.data_size = (cur_off + 15) & ~15;
+        prog.uniform_blocks.push_back(std::move(blk));
+    };
+
+    for (const auto& b : vdecl.blocks) addBlock(b, true);
+    for (const auto& b : fdecl.blocks) addBlock(b, false);
 
     return prog;
 }
