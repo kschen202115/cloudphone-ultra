@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Minimal zero-dependency HTTPS reverse proxy for cloudphone_agent.
 
-Listens on 0.0.0.0:8443 with TLS (/etc/cloudphone/tls.crt + tls.key) and
-forwards HTTP requests to 127.0.0.1:8080 so browsers connecting via a public
-IP get a Secure Context (window.isSecureContext === true) with WebGPU enabled.
+Listens on 0.0.0.0:8080 with per-connection threaded TLS handshake so slow or
+aborted browser probes never block accept(), and automatically 302-redirects
+accidental plain HTTP requests (http://<ip>:8080) to https://<ip>:8080 so
+browsers always get a Secure Context (window.isSecureContext === true) for WebGPU.
 """
 
 import http.client
 import http.server
 import os
+import socket
 import socketserver
 import ssl
 import sys
@@ -72,9 +74,53 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
     do_HEAD = _forward
 
 
-class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+class ThreadedHttpsProxyServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    ssl_ctx = None
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(10.0)
+            first = request.recv(1, socket.MSG_PEEK)
+            if not first:
+                self.shutdown_request(request)
+                return
+            # 0x16 = TLS Handshake record (ClientHello)
+            if first[0] == 0x16:
+                tls_sock = self.ssl_ctx.wrap_socket(request, server_side=True)
+                self.finish_request(tls_sock, client_address)
+                self.shutdown_request(tls_sock)
+                return
+
+            # Plain HTTP request on HTTPS port -> 302 redirect to https://
+            raw = request.recv(4096).decode("latin1", errors="ignore")
+            host = ""
+            path = "/"
+            lines = raw.split("\r\n")
+            if lines and " " in lines[0]:
+                parts = lines[0].split(" ")
+                if len(parts) >= 2 and parts[1].startswith("/"):
+                    path = parts[1]
+            for line in lines[1:]:
+                if line.lower().startswith("host:"):
+                    host = line.split(":", 1)[1].strip()
+                    break
+            if not host:
+                host = f"{request.getsockname()[0]}:{LISTEN_PORT}"
+            loc = f"https://{host}{path}"
+            body = f"Redirecting to {loc}\n".encode("utf-8")
+            resp = (
+                f"HTTP/1.1 302 Found\r\n"
+                f"Location: {loc}\r\n"
+                f"Content-Type: text/plain\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("latin1") + body
+            request.sendall(resp)
+            self.shutdown_request(request)
+        except Exception:
+            self.shutdown_request(request)
 
 
 def main():
@@ -83,8 +129,8 @@ def main():
         sys.exit(1)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=CERT_FILE, keyfile=KEY_FILE)
-    with ThreadedTCPServer((LISTEN_HOST, LISTEN_PORT), ProxyHandler) as httpd:
-        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    ThreadedHttpsProxyServer.ssl_ctx = ctx
+    with ThreadedHttpsProxyServer((LISTEN_HOST, LISTEN_PORT), ProxyHandler) as httpd:
         sys.stdout.write(
             f"cloudphone-https listening on https://{LISTEN_HOST}:{LISTEN_PORT} -> "
             f"http://{BACKEND_HOST}:{BACKEND_PORT}\n"
