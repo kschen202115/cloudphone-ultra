@@ -895,6 +895,9 @@
         this.curProgId = 0;
         this.curDrawFbo = 0;
         this.curReadFbo = 0;
+        this.curVaoId = 0;
+        this.boundBufs = new Map();
+        this.vaoEbo = new Map();
         this.scratchVbos = new Map();
         this.scratchIbo = gl.createBuffer();
         this.decoder = new TextDecoder();
@@ -1074,13 +1077,109 @@
               if (pr && glBi !== 0xFFFFFFFF) gl.uniformBlockBinding(pr, glBi, bp);
               break;
             }
-            case 80: { const n = u32(); for (let i = 0; i < n; i++) this.buffers.set(u32(), gl.createBuffer()); break; }
-            case 81: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), b = this.buffers.get(id); if (b) { gl.deleteBuffer(b); this.buffers.delete(id); } } break; }
-            case 82: { const t = u32(), id = u32(); gl.bindBuffer(t, id ? (this.buffers.get(id) || null) : null); break; }
-            case 83: { const t = u32(), idx = u32(), id = u32(); gl.bindBufferBase(t, idx, id ? (this.buffers.get(id) || null) : null); break; }
-            case 84: { const t = u32(), idx = u32(), id = u32(), off = u32(), sz = u32(); gl.bindBufferRange(t, idx, id ? (this.buffers.get(id) || null) : null, off, sz); break; }
-            case 85: { const t = u32(), sz = u32(), usage = u32(), hasData = u8(); if (hasData) { const s = bytes.subarray(p, p + sz); p += sz; gl.bufferData(t, s, usage); } else { gl.bufferData(t, sz, usage); } break; }
-            case 86: { const t = u32(), off = u32(), s = slice(); gl.bufferSubData(t, off, s); break; }
+            case 80: {
+              const n = u32();
+              for (let i = 0; i < n; i++) {
+                this.buffers.set(u32(), { vbo: null, ibo: null, shadow: null, usage: 0x88E4, vboDirty: false, iboDirty: false });
+              }
+              break;
+            }
+            case 81: {
+              const n = u32();
+              for (let i = 0; i < n; i++) {
+                const id = u32(), rec = this.buffers.get(id);
+                if (rec) {
+                  if (rec.vbo) gl.deleteBuffer(rec.vbo);
+                  if (rec.ibo) gl.deleteBuffer(rec.ibo);
+                  this.buffers.delete(id);
+                }
+              }
+              break;
+            }
+            case 82: {
+              const t = u32(), id = u32();
+              const isElem = (t === 0x8893);
+              if (isElem) this.vaoEbo.set(this.curVaoId, id);
+              else this.boundBufs.set(t, id);
+              if (!id) { gl.bindBuffer(t, null); break; }
+              let rec = this.buffers.get(id);
+              if (!rec) { rec = { vbo: null, ibo: null, shadow: null, usage: 0x88E4, vboDirty: false, iboDirty: false }; this.buffers.set(id, rec); }
+              if (isElem) {
+                if (!rec.ibo) { rec.ibo = gl.createBuffer(); rec.iboDirty = !!rec.shadow; }
+                gl.bindBuffer(t, rec.ibo);
+                if (rec.iboDirty && rec.shadow) { gl.bufferData(t, rec.shadow, rec.usage); rec.iboDirty = false; }
+              } else {
+                if (!rec.vbo) { rec.vbo = gl.createBuffer(); rec.vboDirty = !!rec.shadow; }
+                gl.bindBuffer(t, rec.vbo);
+                if (rec.vboDirty && rec.shadow) { gl.bufferData(t, rec.shadow, rec.usage); rec.vboDirty = false; }
+              }
+              break;
+            }
+            case 83: {
+              const t = u32(), idx = u32(), id = u32();
+              let handle = null;
+              if (id) {
+                let rec = this.buffers.get(id);
+                if (!rec) { rec = { vbo: null, ibo: null, shadow: null, usage: 0x88E4, vboDirty: false, iboDirty: false }; this.buffers.set(id, rec); }
+                if (!rec.vbo) { rec.vbo = gl.createBuffer(); if (rec.shadow) { gl.bindBuffer(t, rec.vbo); gl.bufferData(t, rec.shadow, rec.usage); } }
+                handle = rec.vbo;
+              }
+              gl.bindBufferBase(t, idx, handle);
+              break;
+            }
+            case 84: {
+              const t = u32(), idx = u32(), id = u32(), off = u32(), sz = u32();
+              let handle = null;
+              if (id) {
+                let rec = this.buffers.get(id);
+                if (!rec) { rec = { vbo: null, ibo: null, shadow: null, usage: 0x88E4, vboDirty: false, iboDirty: false }; this.buffers.set(id, rec); }
+                if (!rec.vbo) { rec.vbo = gl.createBuffer(); if (rec.shadow) { gl.bindBuffer(t, rec.vbo); gl.bufferData(t, rec.shadow, rec.usage); } }
+                handle = rec.vbo;
+              }
+              gl.bindBufferRange(t, idx, handle, off, sz);
+              break;
+            }
+            case 85: {
+              const t = u32(), sz = u32(), usage = u32(), hasData = u8();
+              const isElem = (t === 0x8893);
+              const bid = isElem ? (this.vaoEbo.get(this.curVaoId) || 0) : (this.boundBufs.get(t) || 0);
+              const rec = bid ? this.buffers.get(bid) : null;
+              if (hasData) {
+                const s = bytes.subarray(p, p + sz); p += sz;
+                if (rec) {
+                  rec.usage = usage;
+                  rec.shadow = new Uint8Array(s);
+                  if (isElem) { rec.iboDirty = false; rec.vboDirty = true; } else { rec.vboDirty = false; rec.iboDirty = true; }
+                }
+                gl.bufferData(t, s, usage);
+              } else {
+                if (rec) {
+                  rec.usage = usage;
+                  rec.shadow = new Uint8Array(sz);
+                  if (isElem) { rec.iboDirty = false; rec.vboDirty = true; } else { rec.vboDirty = false; rec.iboDirty = true; }
+                }
+                gl.bufferData(t, sz, usage);
+              }
+              break;
+            }
+            case 86: {
+              const t = u32(), off = u32(), s = slice();
+              const isElem = (t === 0x8893);
+              const bid = isElem ? (this.vaoEbo.get(this.curVaoId) || 0) : (this.boundBufs.get(t) || 0);
+              const rec = bid ? this.buffers.get(bid) : null;
+              if (rec) {
+                if (!rec.shadow || off + s.byteLength > rec.shadow.byteLength) {
+                  const ns = new Uint8Array(Math.max(off + s.byteLength, rec.shadow ? rec.shadow.byteLength : 0));
+                  if (rec.shadow) ns.set(rec.shadow, 0);
+                  rec.shadow = ns;
+                  gl.bufferData(t, rec.shadow, rec.usage);
+                }
+                rec.shadow.set(s, off);
+                if (isElem) { rec.iboDirty = false; rec.vboDirty = true; } else { rec.vboDirty = false; rec.iboDirty = true; }
+              }
+              gl.bufferSubData(t, off, s);
+              break;
+            }
             case 87: { gl.copyBufferSubData(u32(), u32(), u32(), u32(), u32()); break; }
             case 88: {
               const idx = u32(), sz = i32(), type = u32(), norm = u8() !== 0, isInt = u8() !== 0, stride = i32(), s = slice();
@@ -1153,7 +1252,7 @@
             case 144: { gl.renderbufferStorageMultisample(u32(), i32(), u32(), i32(), i32()); break; }
             case 145: { const n = u32(); for (let i = 0; i < n; i++) this.vaos.set(u32(), gl.createVertexArray()); break; }
             case 146: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), v = this.vaos.get(id); if (v) { gl.deleteVertexArray(v); this.vaos.delete(id); } } break; }
-            case 147: { const id = u32(); gl.bindVertexArray(id ? (this.vaos.get(id) || null) : null); break; }
+            case 147: { const id = u32(); this.curVaoId = id; gl.bindVertexArray(id ? (this.vaos.get(id) || null) : null); break; }
             case 160: { gl.enableVertexAttribArray(u32()); break; }
             case 161: { gl.disableVertexAttribArray(u32()); break; }
             case 162: { gl.vertexAttribPointer(u32(), i32(), u32(), u8() !== 0, i32(), u32()); break; }

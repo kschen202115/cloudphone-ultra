@@ -1655,8 +1655,6 @@ private:
                     dc->onClosed([this, weak_sess]() {
                         if (auto s = weak_sess.lock()) {
                             LOGI("[%s] DataChannel closed: layers", s->id.c_str());
-                            std::lock_guard<std::mutex> lk(s->dc_mutex);
-                            s->layer_dc.reset();
                         }
                     });
                     dc->onMessage([this](rtc::message_variant data) {
@@ -1702,8 +1700,6 @@ private:
                         gles_relay_.DetachBrowserChannel();
                         if (auto s = weak_sess.lock()) {
                             LOGI("[%s] DataChannel closed: gles", s->id.c_str());
-                            std::lock_guard<std::mutex> lk(s->dc_mutex);
-                            s->gles_dc.reset();
                         }
                         layer_resync_requested_.store(true, std::memory_order_release);
                         Wake();
@@ -1726,8 +1722,6 @@ private:
                 dc->onClosed([this, weak_sess, label]() {
                     if (auto s = weak_sess.lock()) {
                         LOGI("[%s] DataChannel closed: %s", s->id.c_str(), label.c_str());
-                        std::lock_guard<std::mutex> lk(s->dc_mutex);
-                        s->dc.reset();
                     }
                     touch_.ReleaseAll();
                 });

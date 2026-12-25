@@ -565,10 +565,12 @@ public:
 
     void DetachBrowserChannel() {
         std::lock_guard<std::mutex> lk(dc_mu_);
-        browser_connected_.store(false, std::memory_order_release);
-        bootstrap_pending_.store(false, std::memory_order_release);
         send_fn_ = nullptr;
         buffered_fn_ = nullptr;
+        if (!direct_ws_fn_) {
+            browser_connected_.store(false, std::memory_order_release);
+            bootstrap_pending_.store(false, std::memory_order_release);
+        }
     }
 
     // Handle incoming message from browser "gles" DataChannel
