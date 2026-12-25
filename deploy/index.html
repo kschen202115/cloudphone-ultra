@@ -898,10 +898,11 @@
         this.curVaoId = 0;
         this.boundBufs = new Map();
         this.vaoEbo = new Map();
+        this.uboSlotIds = new Map();
         this.scratchVbos = new Map();
         this.scratchIbo = gl.createBuffer();
         this.decoder = new TextDecoder();
-        this.stats = { bs: 0, shOk: 0, shErr: 0, prOk: 0, prErr: 0, draws: 0, unk: 0, lastErr: "", glErr: 0, errOps: [] };
+        this.stats = { bs: 0, shOk: 0, shErr: 0, prOk: 0, prErr: 0, draws: 0, dOk: 0, dFbo0: 0, cTexOk: 0, cTexErr: 0, uOk: 0, uTot: 0, n83: 0, n84: 0, uboLog: "", unk: 0, lastErr: "", glErr: 0, errOps: [] };
       }
 
       getUniformLoc(loc) {
@@ -1039,8 +1040,9 @@
                 else { this.stats.prErr++; this.stats.lastErr = (gl.getProgramInfoLog(pr) || "").slice(0, 80); }
                 const umap = new Map();
                 for (const [nm, loc] of uList) {
+                  this.stats.uTot++;
                   const glLoc = gl.getUniformLocation(pr, nm);
-                  if (glLoc !== null) umap.set(loc, glLoc);
+                  if (glLoc !== null) { umap.set(loc, glLoc); this.stats.uOk++; }
                 }
                 this.uniformLocs.set(pid, umap);
                 const bmap = new Map();
@@ -1117,12 +1119,20 @@
             }
             case 83: {
               const t = u32(), idx = u32(), id = u32();
+              this.stats.n83++;
               this.boundBufs.set(t, id);
+              if (t === 0x8A11) this.uboSlotIds.set(idx, id);
               let handle = null;
               if (id) {
                 let rec = this.buffers.get(id);
                 if (!rec) { rec = { vbo: null, ibo: null, shadow: null, usage: 0x88E4, vboDirty: false, iboDirty: false }; this.buffers.set(id, rec); }
-                if (!rec.vbo) { rec.vbo = gl.createBuffer(); rec.vboDirty = !!rec.shadow; }
+                if (!rec.vbo) { rec.vbo = gl.createBuffer(); rec.vboDirty = true; }
+                if (t === 0x8A11 && (!rec.shadow || rec.shadow.byteLength < 4096)) {
+                  const padded = new Uint8Array(4096);
+                  if (rec.shadow) padded.set(rec.shadow, 0);
+                  rec.shadow = padded;
+                  rec.vboDirty = true;
+                }
                 if (rec.vboDirty && rec.shadow) { gl.bindBuffer(t, rec.vbo); gl.bufferData(t, rec.shadow, rec.usage); rec.vboDirty = false; }
                 handle = rec.vbo;
               }
@@ -1131,6 +1141,7 @@
             }
             case 84: {
               const t = u32(), idx = u32(), id = u32(), off = u32(), sz = u32();
+              this.stats.n84++;
               this.boundBufs.set(t, id);
               let handle = null;
               if (id) {
@@ -1141,6 +1152,7 @@
                 handle = rec.vbo;
               }
               gl.bindBufferRange(t, idx, handle, off, sz);
+              if (this.stats.n84 <= 3) this.stats.uboLog += `R84(${idx},${id},${off},${sz}) `;
               break;
             }
             case 85: {
@@ -1148,21 +1160,39 @@
               const isElem = (t === 0x8893);
               const bid = isElem ? (this.vaoEbo.get(this.curVaoId) || 0) : (this.boundBufs.get(t) || 0);
               const rec = bid ? this.buffers.get(bid) : null;
+              const allocSz = (t === 0x8A11 && sz < 4096) ? 4096 : sz;
               if (hasData) {
                 const s = bytes.subarray(p, p + sz); p += sz;
+                const up = (allocSz > sz) ? (() => { const a = new Uint8Array(allocSz); a.set(s, 0); return a; })() : s;
+                gl.bufferData(t, up, usage);
                 if (rec) {
                   rec.usage = usage;
-                  rec.shadow = new Uint8Array(s);
-                  if (isElem) { rec.iboDirty = false; rec.vboDirty = true; } else { rec.vboDirty = false; rec.iboDirty = true; }
+                  rec.shadow = new Uint8Array(up);
+                  if (isElem) {
+                    rec.iboDirty = false;
+                    if (rec.vbo) { const prev = gl.getParameter(gl.COPY_WRITE_BUFFER_BINDING); gl.bindBuffer(gl.COPY_WRITE_BUFFER, rec.vbo); gl.bufferData(gl.COPY_WRITE_BUFFER, rec.shadow, usage); gl.bindBuffer(gl.COPY_WRITE_BUFFER, prev); rec.vboDirty = false; }
+                    else rec.vboDirty = true;
+                  } else {
+                    rec.vboDirty = false;
+                    if (rec.ibo) { const prev = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, rec.ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, rec.shadow, usage); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, prev); rec.iboDirty = false; }
+                    else rec.iboDirty = true;
+                  }
                 }
-                gl.bufferData(t, s, usage);
               } else {
+                gl.bufferData(t, allocSz, usage);
                 if (rec) {
                   rec.usage = usage;
-                  rec.shadow = new Uint8Array(sz);
-                  if (isElem) { rec.iboDirty = false; rec.vboDirty = true; } else { rec.vboDirty = false; rec.iboDirty = true; }
+                  rec.shadow = new Uint8Array(allocSz);
+                  if (isElem) {
+                    rec.iboDirty = false;
+                    if (rec.vbo) { const prev = gl.getParameter(gl.COPY_WRITE_BUFFER_BINDING); gl.bindBuffer(gl.COPY_WRITE_BUFFER, rec.vbo); gl.bufferData(gl.COPY_WRITE_BUFFER, allocSz, usage); gl.bindBuffer(gl.COPY_WRITE_BUFFER, prev); rec.vboDirty = false; }
+                    else rec.vboDirty = true;
+                  } else {
+                    rec.vboDirty = false;
+                    if (rec.ibo) { const prev = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, rec.ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, allocSz, usage); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, prev); rec.iboDirty = false; }
+                    else rec.iboDirty = true;
+                  }
                 }
-                gl.bufferData(t, sz, usage);
               }
               break;
             }
@@ -1172,16 +1202,40 @@
               const bid = isElem ? (this.vaoEbo.get(this.curVaoId) || 0) : (this.boundBufs.get(t) || 0);
               const rec = bid ? this.buffers.get(bid) : null;
               if (rec) {
+                let grown = false;
                 if (!rec.shadow || off + s.byteLength > rec.shadow.byteLength) {
                   const ns = new Uint8Array(Math.max(off + s.byteLength, rec.shadow ? rec.shadow.byteLength : 0));
                   if (rec.shadow) ns.set(rec.shadow, 0);
                   rec.shadow = ns;
                   gl.bufferData(t, rec.shadow, rec.usage);
+                  grown = true;
                 }
                 rec.shadow.set(s, off);
-                if (isElem) { rec.iboDirty = false; rec.vboDirty = true; } else { rec.vboDirty = false; rec.iboDirty = true; }
+                if (!grown) gl.bufferSubData(t, off, s);
+                if (isElem) {
+                  rec.iboDirty = false;
+                  if (rec.vbo) {
+                    const prev = gl.getParameter(gl.COPY_WRITE_BUFFER_BINDING);
+                    gl.bindBuffer(gl.COPY_WRITE_BUFFER, rec.vbo);
+                    if (grown) gl.bufferData(gl.COPY_WRITE_BUFFER, rec.shadow, rec.usage);
+                    else gl.bufferSubData(gl.COPY_WRITE_BUFFER, off, s);
+                    gl.bindBuffer(gl.COPY_WRITE_BUFFER, prev);
+                    rec.vboDirty = false;
+                  } else rec.vboDirty = true;
+                } else {
+                  rec.vboDirty = false;
+                  if (rec.ibo) {
+                    const prev = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+                    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, rec.ibo);
+                    if (grown) gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, rec.shadow, rec.usage);
+                    else gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, off, s);
+                    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, prev);
+                    rec.iboDirty = false;
+                  } else rec.iboDirty = true;
+                }
+              } else {
+                gl.bufferSubData(t, off, s);
               }
-              gl.bufferSubData(t, off, s);
               break;
             }
             case 87: { gl.copyBufferSubData(u32(), u32(), u32(), u32(), u32()); break; }
@@ -1205,7 +1259,14 @@
             case 104: { const t = u32(), lv = i32(), inf = i32(), w = i32(), h = i32(), brd = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, b.pboOff); else gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, typedViewForGlType(ty, b.data)); break; }
             case 105: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, b.pboOff); else if (b.data) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, typedViewForGlType(ty, b.data)); break; }
             case 106: { gl.texStorage2D(u32(), i32(), u32(), i32(), i32()); break; }
-            case 107: { const t = u32(), lv = i32(), inf = u32(), w = i32(), h = i32(), brd = i32(), s = slice(); gl.compressedTexImage2D(t, lv, inf, w, h, brd, s); break; }
+            case 107: {
+              const t = u32(), lv = i32(), inf = u32(), w = i32(), h = i32(), brd = i32(), s = slice();
+              gl.compressedTexImage2D(t, lv, inf, w, h, brd, s);
+              if (this.stats.cTexOk + this.stats.cTexErr < 50) {
+                if (gl.getError()) this.stats.cTexErr++; else this.stats.cTexOk++;
+              }
+              break;
+            }
             case 108: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), s = slice(); gl.compressedTexSubImage2D(t, lv, xo, yo, w, h, fmt, s); break; }
             case 112: { const t = u32(), pn = u32(), v = i32(); if (pn !== 0x8A48) gl.texParameteri(t, pn, v); break; }
             case 113: { gl.texParameterf(u32(), u32(), f32()); break; }
@@ -1295,34 +1356,40 @@
             case 220: { this.stats.draws++; gl.drawArrays(u32(), i32(), i32()); break; }
             case 221: {
               this.stats.draws++;
+              if (this.curDrawFbo === 0) this.stats.dFbo0++;
               const m = u32(), c = i32(), ty = u32(), off = u32();
-              const isClientIdx = u8();
-              gl.drawElements(m, c, ty, off);
-              if (!this.stats.drawDiag) {
-                const de = gl.getError();
-                if (de) {
-                  const pr = gl.getParameter(gl.CURRENT_PROGRAM);
-                  const ebo = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
-                  const eboSz = ebo ? gl.getBufferParameter(gl.ELEMENT_ARRAY_BUFFER, gl.BUFFER_SIZE) : -1;
-                  const att = [];
-                  for (let i = 0; i < 8; i++) {
-                    if (gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_ENABLED)) {
-                      const vb = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
-                      const sz = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_SIZE);
-                      const st = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_STRIDE);
-                      const off2 = gl.getVertexAttribOffset(i, gl.VERTEX_ATTRIB_ARRAY_POINTER);
-                      const isInt = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_INTEGER);
-                      let vbsz = -1;
-                      if (vb) {
-                        const prev = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
-                        gl.bindBuffer(gl.ARRAY_BUFFER, vb);
-                        vbsz = gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE);
-                        gl.bindBuffer(gl.ARRAY_BUFFER, prev);
-                      }
-                      att.push(`a${i}:sz${sz}/st${st}/o${off2}/vb${vbsz}${isInt?"I":""}`);
+              u8();
+              if (this.stats.draws >= 500 && this.stats.draws < 520) {
+                const pre = gl.getError();
+                gl.drawElements(m, c, ty, off);
+                const post = gl.getError();
+                if (!post) {
+                  this.stats.dOk++;
+                  if (this.stats.draws === 510) {
+                    const pr = gl.getParameter(gl.CURRENT_PROGRAM);
+                    const binfo = [];
+                    for (let bi = 0; bi < 2; bi++) {
+                      const bn = gl.getActiveUniformBlockName(pr, bi);
+                      const idxs = Array.from(gl.getActiveUniformBlockParameter(pr, bi, gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES));
+                      const offs = gl.getActiveUniforms(pr, idxs, gl.UNIFORM_OFFSET);
+                      const parts = idxs.slice(0, 4).map((uid, k) => `${gl.getActiveUniform(pr, uid).name}@${offs[k]}`);
+                      binfo.push(`${bn}:[${parts.join(",")}]`);
                     }
+                    const b1 = this.uboSlotIds.get(1) || 0;
+                    const r1 = b1 ? this.buffers.get(b1) : null;
+                    let u1s = "";
+                    if (r1 && r1.shadow && r1.shadow.byteLength >= 128) {
+                      const fv = new Float32Array(r1.shadow.buffer, r1.shadow.byteOffset, 32);
+                      const nz = [];
+                      for (let i = 0; i < 32; i++) if (Math.abs(fv[i]) > 1e-6) nz.push(`${i*4}:${fv[i].toFixed(2)}`);
+                      u1s = nz.slice(0, 6).join(",");
+                    }
+                    this.stats.drawDiag = `OK510 ${binfo.join(" ")} u1=[${u1s}]`;
                   }
-                  const nb = pr ? gl.getProgramParameter(pr, gl.ACTIVE_UNIFORM_BLOCKS) : 0;
+                }
+                else if (!this.stats.drawDiag) {
+                  const pr = gl.getParameter(gl.CURRENT_PROGRAM);
+                  const nb = pr ? gl.getProgramParameter(pr, gl.ACTIVE_UNIFORM_BLOCKS) : -1;
                   const ubos = [];
                   for (let i = 0; i < nb; i++) {
                     const nm = gl.getActiveUniformBlockName(pr, i);
@@ -1332,16 +1399,10 @@
                     const usz = gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, bp);
                     ubos.push(`${nm}@${bp}:${!!ub}/${usz}<${req}`);
                   }
-                  const eboId = this.vaoEbo.get(this.curVaoId) || 0;
-                  const eboRec = eboId ? this.buffers.get(eboId) : null;
-                  let idx0 = "";
-                  if (eboRec && eboRec.shadow && eboRec.shadow.byteLength >= off + 12) {
-                    const u16v = new Uint16Array(eboRec.shadow.buffer, eboRec.shadow.byteOffset + off, 6);
-                    idx0 = `idx=${Array.from(u16v).join(",")}`;
-                  }
-                  this.stats.drawDiag = `D221:${de} pr=${this.curProgId} nb=${nb}[${ubos.join(" ")}] ${idx0} fbo=${this.curDrawFbo}`;
-                  this.stats.lastErr = this.stats.drawDiag;
+                  this.stats.drawDiag = `D500:${post} n83=${this.stats.n83} n84=${this.stats.n84} [${ubos.join(" ")}] ${this.stats.uboLog}`;
                 }
+              } else {
+                gl.drawElements(m, c, ty, off);
               }
               break;
             }
@@ -1492,12 +1553,32 @@
             const px = new Uint8Array(4);
             const prevFb = g.getParameter(g.FRAMEBUFFER_BINDING);
             g.bindFramebuffer(g.FRAMEBUFFER, null);
-            g.readPixels(Math.floor(g.canvas.width / 2), Math.floor(g.canvas.height / 2), 1, 1, g.RGBA, g.UNSIGNED_BYTE, px);
+            let maxPx = 0;
+            for (let yy = 1; yy <= 4; yy++) {
+              for (let xx = 1; xx <= 4; xx++) {
+                g.readPixels(Math.floor(g.canvas.width * xx / 5), Math.floor(g.canvas.height * yy / 5), 1, 1, g.RGBA, g.UNSIGNED_BYTE, px);
+                maxPx = Math.max(maxPx, px[0], px[1], px[2]);
+              }
+            }
+            let fbo5Max = -1;
+            const fb5 = glesExecutor.fbos.get(5);
+            if (fb5) {
+              g.bindFramebuffer(g.FRAMEBUFFER, fb5);
+              if (g.checkFramebufferStatus(g.FRAMEBUFFER) === g.FRAMEBUFFER_COMPLETE) {
+                fbo5Max = 0;
+                for (let yy = 1; yy <= 4; yy++) {
+                  for (let xx = 1; xx <= 4; xx++) {
+                    g.readPixels(Math.floor(g.canvas.width * xx / 5), Math.floor(g.canvas.height * yy / 5), 1, 1, g.RGBA, g.UNSIGNED_BYTE, px);
+                    fbo5Max = Math.max(fbo5Max, px[0], px[1], px[2]);
+                  }
+                }
+              }
+            }
             g.bindFramebuffer(g.FRAMEBUFFER, prevFb);
-            pxStr = ` px:${px[0]},${px[1]},${px[2]}`;
+            pxStr = ` max0:${maxPx} max5:${fbo5Max} ${g.canvas.width}x${g.canvas.height}`;
           } catch (ex) {}
         }
-        diagEl.textContent = `bs:${s.bs} sh:${s.shOk}/${s.shErr}err pr:${s.prOk}/${s.prErr}err tex:${glesExecutor.textures.size} buf:${glesExecutor.buffers.size} dr:${s.draws} unk:${s.unk} glErr:${s.glErr}${pxStr} ${s.drawDiag || s.lastErr}`;
+        diagEl.textContent = `bs:${s.bs} sh:${s.shOk}/${s.shErr}e pr:${s.prOk}/${s.prErr}e dOk:${s.dOk} tex:${glesExecutor.textures.size} dr:${s.draws}${pxStr} ${s.lastErr}`;
       }
       fpsCounter = 0;
       bytesCounter = 0;

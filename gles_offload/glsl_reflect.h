@@ -226,7 +226,19 @@ inline std::unordered_map<std::string, int> parseIntDefines(const std::string& s
 inline bool isQualifier(const std::string& t) {
     return t == "lowp" || t == "mediump" || t == "highp" ||
            t == "flat" || t == "smooth" || t == "centroid" ||
-           t == "const" || t == "invariant";
+           t == "const" || t == "invariant" ||
+           t == "UNITY_UNIFORM" || t == "UNITY_NO_LINEAR_COLORSPACE";
+}
+
+inline bool isKnownGlslType(const std::string& t) {
+    return t == "float" || t == "vec2" || t == "vec3" || t == "vec4" ||
+           t == "int" || t == "ivec2" || t == "ivec3" || t == "ivec4" ||
+           t == "uint" || t == "uvec2" || t == "uvec3" || t == "uvec4" ||
+           t == "bool" || t == "bvec2" || t == "bvec3" || t == "bvec4" ||
+           t == "mat2" || t == "mat3" || t == "mat4" ||
+           t == "sampler2D" || t == "samplerExternalOES" || t == "sampler3D" ||
+           t == "samplerCube" || t == "sampler2DShadow" || t == "sampler2DArray" ||
+           t == "isampler2D" || t == "usampler2D";
 }
 
 struct StructField {
@@ -367,6 +379,12 @@ inline ShaderDecls parseShaderDecls(const std::string& raw_src, bool is_vertex) 
                         while (i < n && isQualifier(toks[i])) ++i;
                         if (i >= n || toks[i] == "}") continue;
                     }
+                    // Skip any empty-macro prefix (e.g. UNITY_UNIFORM) before precision/type
+                    while (i + 1 < n && !isKnownGlslType(toks[i]) &&
+                           (isQualifier(toks[i]) || isQualifier(toks[i + 1]) || isKnownGlslType(toks[i + 1]))) {
+                        ++i;
+                    }
+                    if (i >= n || toks[i] == "}") continue;
                     std::string ftype = toks[i++];
                     while (i < n && toks[i] != ";" && toks[i] != "}") {
                         if (toks[i] == ",") { ++i; continue; }

@@ -47,8 +47,8 @@ static void testGlslReflector() {
         uniform mat4 uMVP;
         uniform mat4 uBones[MAX_BONES];
         uniform SceneBlock {
-            mat4 view;
-            mat4 proj;
+            UNITY_UNIFORM mat4 view;
+            UNITY_UNIFORM vec4 proj[2];
         };
         out vec2 vUv;
         void main() {
@@ -83,6 +83,11 @@ static void testGlslReflector() {
     assert(refl.getUniformLocation("uBones[3]") == b0 + 3);
     assert(refl.getUniformLocation("uLight.pos") >= 1);
     assert(refl.getUniformLocation("uLight.color") >= 1);
+    assert(refl.uniform_blocks.size() == 1);
+    assert(refl.uniform_blocks[0].data_size == 96);
+    assert(refl.uniform_blocks[0].active_uniform_indices.size() == 2);
+    assert(refl.uniforms[refl.uniform_blocks[0].active_uniform_indices[0]].offset == 0);
+    assert(refl.uniforms[refl.uniform_blocks[0].active_uniform_indices[1]].offset == 64);
     assert(refl.getUniformLocation("uTex") >= 1);
     assert(refl.getUniformBlockIndex("SceneBlock") == 0);
     std::cout << "[PASS] testGlslReflector (attribs=" << refl.attribs.size()
