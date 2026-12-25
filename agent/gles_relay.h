@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gles_protocol.h"
@@ -69,7 +70,24 @@ public:
             if (op == OP_DESTROY_CONTEXT) {
                 contexts_.erase(context_id);
                 ctx_binds_.erase(context_id);
+                ctx_blobs_.erase(context_id);
                 return;
+            }
+
+            // Deduplicate OP_BLOB_PUT by 64-bit hash so identical assets are stored once
+            if (op == OP_BLOB_PUT && cmd_len >= 10) {
+                uint64_t h = 0;
+                std::memcpy(&h, data + cmd_start + 2, 8);
+                if (!ctx_blobs_[context_id].insert(h).second) continue;
+            }
+
+            // Drop per-frame dynamic/stream VBO orphaning (Unity re-uploads these every frame)
+            if (op == OP_BUFFER_DATA && cmd_len >= 14) {
+                uint32_t usage = 0;
+                std::memcpy(&usage, data + cmd_start + 10, 4);
+                if (usage == 0x88E0u /* GL_STREAM_DRAW */ || usage == 0x88E8u /* GL_DYNAMIC_DRAW */) {
+                    continue;
+                }
             }
 
             // Record latest bindings in-memory without appending per-frame bind churn;
@@ -122,12 +140,14 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         contexts_.erase(context_id);
         ctx_binds_.erase(context_id);
+        ctx_blobs_.erase(context_id);
     }
 
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         contexts_.clear();
         ctx_binds_.clear();
+        ctx_blobs_.clear();
     }
 
     // Build a single uncompressed bootstrap command stream containing all
@@ -410,6 +430,7 @@ private:
     mutable std::mutex mu_;
     std::map<uint32_t, std::vector<uint8_t>> contexts_;
     std::map<uint32_t, BindShadow> ctx_binds_;
+    std::map<uint32_t, std::unordered_set<uint64_t>> ctx_blobs_;
 };
 
 // -----------------------------------------------------------------------------
