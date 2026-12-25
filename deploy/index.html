@@ -1482,12 +1482,16 @@
           let o = 0;
           for (const c of glesChunks) { full.set(c, o); o += c.length; }
           glesChunks = []; glesTotal = 0;
-          if (glesFlags & 4) {
-            const rawLen = new DataView(full.buffer, full.byteOffset, 4).getUint32(0, true);
-            full = lz4Decompress(full.subarray(4), rawLen);
+          try {
+            if (glesFlags & 4) {
+              const rawLen = new DataView(full.buffer, full.byteOffset, 4).getUint32(0, true);
+              full = lz4Decompress(full.subarray(4), rawLen);
+            }
+            if (glesFlags & 8 && glesExecutor) glesExecutor.stats.bs++;
+            if (glesExecutor) glesExecutor.executeBatch(full);
+          } catch (e) {
+            if (glesExecutor) glesExecutor.stats.lastErr = "RX:" + (e && e.message ? e.message : e);
           }
-          if (glesFlags & 8 && glesExecutor) glesExecutor.stats.bs++;
-          if (glesExecutor) glesExecutor.executeBatch(full);
         }
       };
 

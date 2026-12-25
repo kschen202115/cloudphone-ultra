@@ -620,24 +620,16 @@ private:
             }
         }
 
-        // Backpressure guard for live frames; for bootstrap snapshots, pace cleanly
-        // until SCTP buffer drains so large shader/texture snapshots never truncate.
-        if (!is_bootstrap && buffered_fn_ && buffered_fn_() > 4u * 1024u * 1024u) {
+        // Non-blocking / bounded flow control so RunLoop() NEVER stalls reading the Unix socket
+        if (buffered_fn_ && buffered_fn_() > (is_bootstrap ? 8u : 2u) * 1024u * 1024u) {
             return;
         }
 
+        constexpr size_t kSctpChunk = 16 * 1024;
         size_t off = 0;
         std::vector<uint8_t> chunk;
         while (off < tx_len || (tx_len == 0 && off == 0)) {
-            if (buffered_fn_) {
-                int wait_iters = 0;
-                while (buffered_fn_() > 1024u * 1024u && wait_iters < 2500) {
-                    if (!browser_connected_.load(std::memory_order_acquire)) return;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    ++wait_iters;
-                }
-            }
-            const size_t n = std::min<size_t>(kDcChunkMaxPayload, tx_len - off);
+            const size_t n = std::min<size_t>(kSctpChunk, tx_len - off);
             GlesDcChunkHeader ch{};
             ch.type = kDcTypeGlesChunk;
             ch.flags = 0;
@@ -650,14 +642,7 @@ private:
             chunk.resize(sizeof(ch) + n);
             std::memcpy(chunk.data(), &ch, sizeof(ch));
             if (n > 0) std::memcpy(chunk.data() + sizeof(ch), tx_ptr + off, n);
-            if (!send_fn_(chunk.data(), chunk.size())) {
-                if (is_bootstrap && browser_connected_.load(std::memory_order_acquire)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                    if (!send_fn_(chunk.data(), chunk.size())) break;
-                } else {
-                    break;
-                }
-            }
+            if (!send_fn_(chunk.data(), chunk.size())) break;
             bytes_total_.fetch_add(chunk.size(), std::memory_order_relaxed);
             off += n;
             if (tx_len == 0) break;
@@ -787,6 +772,10 @@ private:
                             Log("gles_relay: app disconnected: " + it->second.proc_name);
                             ::close(cfd);
                             clients_.erase(it);
+                            if (clients_.empty()) {
+                                tracker_.clear();
+                                Log("gles_relay: all apps disconnected, cleared state tracker");
+                            }
                         }
                     }
                 }
