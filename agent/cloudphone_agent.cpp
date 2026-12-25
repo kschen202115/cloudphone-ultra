@@ -1118,6 +1118,14 @@ private:
         }
     }
 
+    void Wake() {
+        if (wake_pipe_[1] >= 0) {
+            uint8_t b = 1;
+            ssize_t n = write(wake_pipe_[1], &b, 1);
+            (void)n;
+        }
+    }
+
     // ---- shared memory ----------------------------------------------------
     static void EnsureParentDir(const std::string& file_path) {
         std::error_code ec;
@@ -1973,10 +1981,12 @@ private:
                 if (layer_ctrl_) {
                     int lw = static_cast<int>(layer_ctrl_->width.load(std::memory_order_relaxed));
                     int lh = static_cast<int>(layer_ctrl_->height.load(std::memory_order_relaxed));
-                    if (lw > 0 && lh > 0) {
+                    if (lw > 0 && lh > 0 &&
+                        (lw != status_w_.load(std::memory_order_relaxed) ||
+                         lh != status_h_.load(std::memory_order_relaxed))) {
                         status_w_.store(lw, std::memory_order_relaxed);
                         status_h_.store(lh, std::memory_order_relaxed);
-                        touch_.SetDimensions(lw, lh);
+                        touch_.Init(lw, lh);
                     }
                 }
                 touch_.EnsureNodeAlive();
