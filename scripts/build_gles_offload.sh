@@ -74,9 +74,9 @@ build_arch() {
               "${OUT_DIR}/libGLESv2_cloudphone${bits}.so"
 
     if [ -n "$NM" ]; then
-        "$NM" -D "${OUT_DIR}/libEGL_cloudphone${bits}.so" | grep -q " T eglSwapBuffers$" \
+        "$NM" -D "${OUT_DIR}/libEGL_cloudphone${bits}.so" | grep -E " T eglSwapBuffers$" >/dev/null \
             || { echo "[gles-offload] ERROR: eglSwapBuffers missing (${bits}-bit)" >&2; exit 1; }
-        "$NM" -D "${OUT_DIR}/libGLESv2_cloudphone${bits}.so" | grep -q " T glDrawElements$" \
+        "$NM" -D "${OUT_DIR}/libGLESv2_cloudphone${bits}.so" | grep -E " T glDrawElements$" >/dev/null \
             || { echo "[gles-offload] ERROR: glDrawElements missing (${bits}-bit)" >&2; exit 1; }
         echo "[gles-offload] ${bits}-bit symbol check: OK"
     fi
