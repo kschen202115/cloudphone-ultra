@@ -114,30 +114,18 @@ uint32_t computeMaxIndex(GLsizei count, GLenum type, const void* indices) {
     return max_idx + 1;
 }
 
-// Helper: emit blob with optional hash-dedup for >=4 KiB immutable uploads
-void writeMaybeHashedBlob(gles::ContextState* ctx, const void* data, uint32_t bytes) {
-    gles::CmdWriter cw(ctx->cmd_buf);
-    if (!data || bytes == 0) {
-        cw.u8(0);  // inline empty
-        cw.u32(0);
-        return;
+// Emit OP_BLOB_PUT BEFORE the parent texture/buffer opcode so the stream stays strictly framed.
+inline bool prepareBlobRef(gles::ContextState* ctx, const void* data, uint32_t bytes,
+                           uint64_t& out_hash) {
+    if (!data || bytes < 4096) return false;
+    out_hash = gles::hash64(data, bytes);
+    if (gles::getTransport().markBlobSent(out_hash)) {
+        gles::CmdWriter cw(ctx->cmd_buf);
+        cw.op(gles::OP_BLOB_PUT);
+        cw.u64(out_hash);
+        cw.bytes(data, bytes);
     }
-    if (bytes >= 4096) {
-        uint64_t h = gles::hash64(data, bytes);
-        if (gles::getTransport().markBlobSent(h)) {
-            cw.op(gles::OP_BLOB_PUT);
-            cw.u64(h);
-            cw.bytes(data, bytes);
-        }
-        // NOTE: caller encodes inline vs ref via separate flag if desired;
-        // for simplicity and stream self-containment in state tracker,
-        // emit inline bytes when <4096, or ref tag=1 + hash when >=4096.
-        cw.u8(1);  // blob hash ref
-        cw.u64(h);
-        return;
-    }
-    cw.u8(0);  // inline
-    cw.bytes(data, bytes);
+    return true;
 }
 
 std::string buildExtensionsString(uint32_t ext_mask) {
@@ -1050,6 +1038,10 @@ GL_EXPORT void glTexImage2D(GLenum target, GLint level, GLint internalformat, GL
                     ? gles::computeTexImageBytes(width, height, format, type,
                                                  ctx->unpack_alignment, ctx->unpack_row_length)
                     : 0;
+    uint64_t blob_hash = 0;
+    const bool use_blob_ref = (ctx->pixel_unpack_buffer == 0 && pixels && sz >= 4096)
+                                  ? prepareBlobRef(ctx, pixels, static_cast<uint32_t>(sz), blob_hash)
+                                  : false;
     gles::CmdWriter cw(ctx->cmd_buf);
     cw.op(gles::OP_TEX_IMAGE_2D);
     cw.u32(target);
@@ -1063,8 +1055,12 @@ GL_EXPORT void glTexImage2D(GLenum target, GLint level, GLint internalformat, GL
     if (ctx->pixel_unpack_buffer != 0) {
         cw.u8(2);  // PBO offset
         cw.u32(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pixels)));
+    } else if (use_blob_ref) {
+        cw.u8(1);  // blob hash ref (OP_BLOB_PUT already emitted before OP_TEX_IMAGE_2D)
+        cw.u64(blob_hash);
     } else if (pixels && sz > 0) {
-        writeMaybeHashedBlob(ctx, pixels, static_cast<uint32_t>(sz));
+        cw.u8(0);
+        cw.bytes(pixels, static_cast<uint32_t>(sz));
     } else {
         cw.u8(0);
         cw.u32(0);
