@@ -1289,7 +1289,24 @@
             case 204: { gl.polygonOffset(f32(), f32()); break; }
             case 205: { gl.lineWidth(f32()); break; }
             case 220: { this.stats.draws++; gl.drawArrays(u32(), i32(), i32()); break; }
-            case 221: { this.stats.draws++; const m = u32(), c = i32(), ty = u32(), off = u32(); u8(); gl.drawElements(m, c, ty, off); break; }
+            case 221: {
+              this.stats.draws++;
+              const m = u32(), c = i32(), ty = u32(), off = u32();
+              const isClientIdx = u8();
+              gl.drawElements(m, c, ty, off);
+              if (!this.stats.drawDiag) {
+                const de = gl.getError();
+                if (de) {
+                  const pr = gl.getParameter(gl.CURRENT_PROGRAM);
+                  const ebo = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+                  const eboSz = ebo ? gl.getBufferParameter(gl.ELEMENT_ARRAY_BUFFER, gl.BUFFER_SIZE) : -1;
+                  const fb = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+                  this.stats.drawDiag = `D221:${de} pr=${!!pr}(${this.curProgId}) ebo=${eboSz} fb=${fb} c=${c} ty=${ty} off=${off} cli=${isClientIdx} vao=${this.curVaoId}`;
+                  this.stats.lastErr = this.stats.drawDiag;
+                }
+              }
+              break;
+            }
             case 222: { this.stats.draws++; gl.drawArraysInstanced(u32(), i32(), i32(), i32()); break; }
             case 223: { this.stats.draws++; const m = u32(), c = i32(), ty = u32(), off = u32(), ic = i32(); u8(); gl.drawElementsInstanced(m, c, ty, off, ic); break; }
             case 240: { const k = hashKey(), s = slice(); this.blobs.set(k, new Uint8Array(s)); break; }
@@ -1442,7 +1459,7 @@
             pxStr = ` px:${px[0]},${px[1]},${px[2]}`;
           } catch (ex) {}
         }
-        diagEl.textContent = `bs:${s.bs} sh:${s.shOk}/${s.shErr}err pr:${s.prOk}/${s.prErr}err tex:${glesExecutor.textures.size} buf:${glesExecutor.buffers.size} dr:${s.draws} unk:${s.unk} glErr:${s.glErr}${pxStr} ${s.lastErr}`;
+        diagEl.textContent = `bs:${s.bs} sh:${s.shOk}/${s.shErr}err pr:${s.prOk}/${s.prErr}err tex:${glesExecutor.textures.size} buf:${glesExecutor.buffers.size} dr:${s.draws} unk:${s.unk} glErr:${s.glErr}${pxStr} ${s.drawDiag || s.lastErr}`;
       }
       fpsCounter = 0;
       bytesCounter = 0;

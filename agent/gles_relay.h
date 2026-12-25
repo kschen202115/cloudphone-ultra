@@ -45,7 +45,8 @@ namespace gles {
 // -----------------------------------------------------------------------------
 class GlesStateTracker {
 public:
-    static constexpr size_t kMaxContextLogBytes = 24 * 1024 * 1024;  // 24 MiB cap
+    static constexpr size_t kMaxContextLogBytes = 96 * 1024 * 1024;  // 96 MiB total cap
+    static constexpr size_t kMaxBulkBlobBytes = 80 * 1024 * 1024;    // reserve 16 MiB for shaders/programs/buffers/FBOs
 
     // Walk a raw (uncompressed) command stream batch and retain ONLY persistent
     // resource creation/upload commands while dropping transient per-frame
@@ -67,11 +68,11 @@ public:
             const size_t cmd_end = r.pos();
             const size_t cmd_len = cmd_end - cmd_start;
 
+            // Never erase contexts_ on OP_DESTROY_CONTEXT: shared EGL contexts
+            // (Unity loading threads) create shaders/programs/textures/buffers
+            // that the main render context continues using after destroy.
             if (op == OP_DESTROY_CONTEXT) {
-                contexts_.erase(context_id);
-                ctx_binds_.erase(context_id);
-                ctx_blobs_.erase(context_id);
-                return;
+                continue;
             }
 
             // Deduplicate OP_BLOB_PUT by 64-bit hash so identical assets are stored once
@@ -142,7 +143,11 @@ public:
             }
 
             if (keep && cmd_len > 0) {
-                if (ctx_log.size() + cmd_len + 32 <= kMaxContextLogBytes) {
+                const bool is_bulk = (op == OP_BLOB_PUT || op == OP_TEX_IMAGE_2D ||
+                                      op == OP_TEX_SUB_IMAGE_2D || op == OP_COMPRESSED_TEX_IMAGE_2D ||
+                                      op == OP_COMPRESSED_TEX_SUB_IMAGE_2D);
+                const size_t cap = is_bulk ? kMaxBulkBlobBytes : kMaxContextLogBytes;
+                if (ctx_log.size() + cmd_len + 32 <= cap) {
                     emitNeededBind(op, data + cmd_start + 2, cmd_len - 2, binds, ctx_log);
                     ctx_log.insert(ctx_log.end(), data + cmd_start, data + cmd_end);
                 }

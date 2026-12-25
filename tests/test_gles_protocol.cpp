@@ -127,11 +127,13 @@ static void testStateTrackerBootstrap() {
     }
     assert(persistent_ops == 1);
 
-    // Destroy context should purge state
+    // Destroy context preserves shared-group resources until process disconnects (clear())
     std::vector<uint8_t> destroy_batch;
     gles::CmdWriter dw(destroy_batch);
     dw.op(gles::OP_DESTROY_CONTEXT); dw.u32(1);
     tracker.recordBatch(1, destroy_batch.data(), destroy_batch.size());
+    assert(tracker.contextCount() == 1);
+    tracker.clear();
     assert(tracker.contextCount() == 0);
     std::cout << "[PASS] testStateTrackerBootstrap (batch=" << batch.size()
               << "B -> snapshot=" << snap.size() << "B)\n";
