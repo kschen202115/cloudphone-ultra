@@ -884,6 +884,7 @@
         this.shaders = new Map();
         this.programs = new Map();
         this.uniformLocs = new Map();
+        this.uniformBlocks = new Map();
         this.buffers = new Map();
         this.textures = new Map();
         this.samplers = new Map();
@@ -892,10 +893,12 @@
         this.vaos = new Map();
         this.blobs = new Map();
         this.curProgId = 0;
+        this.curDrawFbo = 0;
+        this.curReadFbo = 0;
         this.scratchVbos = new Map();
         this.scratchIbo = gl.createBuffer();
         this.decoder = new TextDecoder();
-        this.stats = { bs: 0, shOk: 0, shErr: 0, prOk: 0, prErr: 0, draws: 0, unk: 0, lastErr: "", glErr: 0 };
+        this.stats = { bs: 0, shOk: 0, shErr: 0, prOk: 0, prErr: 0, draws: 0, unk: 0, lastErr: "", glErr: 0, errOps: [] };
       }
 
       getUniformLoc(loc) {
@@ -953,6 +956,37 @@
         const f32Arr = (cnt) => { const out = new Float32Array(cnt); for (let i = 0; i < cnt; i++) out[i] = f32(); return out; };
         const i32Arr = (cnt) => { const out = new Int32Array(cnt); for (let i = 0; i < cnt; i++) out[i] = i32(); return out; };
         const u32Arr = (cnt) => { const out = new Uint32Array(cnt); for (let i = 0; i < cnt; i++) out[i] = u32(); return out; };
+        const typedViewForGlType = (ty, u8view) => {
+          if (!u8view) return null;
+          // WebGL2 requires matching TypedArray views for non-8-bit pixel types.
+          const copyAligned = (Ctor, elemBytes) => {
+            if ((u8view.byteOffset % elemBytes) === 0 && (u8view.byteLength % elemBytes) === 0) {
+              return new Ctor(u8view.buffer, u8view.byteOffset, u8view.byteLength / elemBytes);
+            }
+            const ab = u8view.slice().buffer;
+            return new Ctor(ab, 0, Math.floor(ab.byteLength / elemBytes));
+          };
+          switch (ty) {
+            case 0x1400: return new Int8Array(u8view.buffer, u8view.byteOffset, u8view.byteLength); // BYTE
+            case 0x1402: return copyAligned(Int16Array, 2); // SHORT
+            case 0x1403: // UNSIGNED_SHORT
+            case 0x8363: // UNSIGNED_SHORT_5_6_5
+            case 0x8033: // UNSIGNED_SHORT_4_4_4_4
+            case 0x8034: // UNSIGNED_SHORT_5_5_5_1
+            case 0x140B: // HALF_FLOAT
+            case 0x8D61: // HALF_FLOAT_OES
+              return copyAligned(Uint16Array, 2);
+            case 0x1404: return copyAligned(Int32Array, 4); // INT
+            case 0x1405: // UNSIGNED_INT
+            case 0x84FA: // UNSIGNED_INT_24_8
+            case 0x8368: // UNSIGNED_INT_2_10_10_10_REV
+            case 0x8C3B: // UNSIGNED_INT_10F_11F_11F_REV
+            case 0x8C3E: // UNSIGNED_INT_5_9_9_9_REV
+              return copyAligned(Uint32Array, 4);
+            case 0x1406: return copyAligned(Float32Array, 4); // FLOAT
+            default: return u8view;
+          }
+        };
         const readMaybeBlob = () => {
           const mode = u8();
           if (mode === 0) { const s = slice(); return { mode: 0, data: s.length ? s : null }; }
@@ -994,7 +1028,8 @@
               const uList = [];
               for (let i = 0; i < nu; i++) uList.push([str(), i32()]);
               const nb = u32();
-              for (let i = 0; i < nb; i++) { str(); u32(); }
+              const bList = [];
+              for (let i = 0; i < nb; i++) bList.push([str(), u32()]);
               if (pr) {
                 gl.linkProgram(pr);
                 if (gl.getProgramParameter(pr, gl.LINK_STATUS)) this.stats.prOk++;
@@ -1005,6 +1040,14 @@
                   if (glLoc !== null) umap.set(loc, glLoc);
                 }
                 this.uniformLocs.set(pid, umap);
+                const bmap = new Map();
+                if (typeof gl.getUniformBlockIndex === "function") {
+                  for (const [nm, idx] of bList) {
+                    const glIdx = gl.getUniformBlockIndex(pr, nm);
+                    if (glIdx !== 0xFFFFFFFF && glIdx !== undefined) bmap.set(idx, glIdx);
+                  }
+                }
+                this.uniformBlocks.set(pid, bmap);
               }
               break;
             }
@@ -1023,7 +1066,14 @@
             case 62: { const l = i32(), c = u32(), tr = u8() !== 0, v = f32Arr(c * 4); const glL = this.getUniformLoc(l); if (glL) gl.uniformMatrix2fv(glL, tr, v); break; }
             case 63: { const l = i32(), c = u32(), tr = u8() !== 0, v = f32Arr(c * 9); const glL = this.getUniformLoc(l); if (glL) gl.uniformMatrix3fv(glL, tr, v); break; }
             case 64: { const l = i32(), c = u32(), tr = u8() !== 0, v = f32Arr(c * 16); const glL = this.getUniformLoc(l); if (glL) gl.uniformMatrix4fv(glL, tr, v); break; }
-            case 65: { const pid = u32(), bi = u32(), bp = u32(); const pr = this.programs.get(pid); if (pr) gl.uniformBlockBinding(pr, bi, bp); break; }
+            case 65: {
+              const pid = u32(), bi = u32(), bp = u32();
+              const pr = this.programs.get(pid);
+              const bm = this.uniformBlocks.get(pid);
+              const glBi = (bm && bm.has(bi)) ? bm.get(bi) : bi;
+              if (pr && glBi !== 0xFFFFFFFF) gl.uniformBlockBinding(pr, glBi, bp);
+              break;
+            }
             case 80: { const n = u32(); for (let i = 0; i < n; i++) this.buffers.set(u32(), gl.createBuffer()); break; }
             case 81: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), b = this.buffers.get(id); if (b) { gl.deleteBuffer(b); this.buffers.delete(id); } } break; }
             case 82: { const t = u32(), id = u32(); gl.bindBuffer(t, id ? (this.buffers.get(id) || null) : null); break; }
@@ -1036,10 +1086,12 @@
               const idx = u32(), sz = i32(), type = u32(), norm = u8() !== 0, isInt = u8() !== 0, stride = i32(), s = slice();
               let vb = this.scratchVbos.get(idx);
               if (!vb) { vb = gl.createBuffer(); this.scratchVbos.set(idx, vb); }
+              const prevAb = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
               gl.bindBuffer(gl.ARRAY_BUFFER, vb);
               gl.bufferData(gl.ARRAY_BUFFER, s, gl.STREAM_DRAW);
               if (isInt) gl.vertexAttribIPointer(idx, sz, type, stride, 0);
               else gl.vertexAttribPointer(idx, sz, type, norm, stride, 0);
+              gl.bindBuffer(gl.ARRAY_BUFFER, prevAb);
               break;
             }
             case 89: { const s = slice(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.scratchIbo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, s, gl.STREAM_DRAW); break; }
@@ -1047,12 +1099,12 @@
             case 101: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), t = this.textures.get(id); if (t) { gl.deleteTexture(t); this.textures.delete(id); } } break; }
             case 102: { gl.activeTexture(u32()); break; }
             case 103: { const t = u32(), id = u32(); gl.bindTexture(t, id ? (this.textures.get(id) || null) : null); break; }
-            case 104: { const t = u32(), lv = i32(), inf = i32(), w = i32(), h = i32(), brd = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, b.pboOff); else gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, b.data); break; }
-            case 105: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, b.pboOff); else if (b.data) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, b.data); break; }
+            case 104: { const t = u32(), lv = i32(), inf = i32(), w = i32(), h = i32(), brd = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, b.pboOff); else gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, typedViewForGlType(ty, b.data)); break; }
+            case 105: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, b.pboOff); else if (b.data) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, typedViewForGlType(ty, b.data)); break; }
             case 106: { gl.texStorage2D(u32(), i32(), u32(), i32(), i32()); break; }
             case 107: { const t = u32(), lv = i32(), inf = u32(), w = i32(), h = i32(), brd = i32(), s = slice(); gl.compressedTexImage2D(t, lv, inf, w, h, brd, s); break; }
             case 108: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), s = slice(); gl.compressedTexSubImage2D(t, lv, xo, yo, w, h, fmt, s); break; }
-            case 112: { gl.texParameteri(u32(), u32(), i32()); break; }
+            case 112: { const t = u32(), pn = u32(), v = i32(); if (pn !== 0x8A48) gl.texParameteri(t, pn, v); break; }
             case 113: { gl.texParameterf(u32(), u32(), f32()); break; }
             case 114: { gl.generateMipmap(u32()); break; }
             case 115: { gl.pixelStorei(u32(), i32()); break; }
@@ -1065,13 +1117,35 @@
             case 122: { const id = u32(), pn = u32(), v = f32(); const sm = this.samplers.get(id); if (sm) gl.samplerParameterf(sm, pn, v); break; }
             case 130: { const n = u32(); for (let i = 0; i < n; i++) this.fbos.set(u32(), gl.createFramebuffer()); break; }
             case 131: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), f = this.fbos.get(id); if (f) { gl.deleteFramebuffer(f); this.fbos.delete(id); } } break; }
-            case 132: { const t = u32(), id = u32(); gl.bindFramebuffer(t, id ? (this.fbos.get(id) || null) : null); break; }
+            case 132: {
+              const t = u32(), id = u32();
+              if (t === 0x8D40) { this.curDrawFbo = id; this.curReadFbo = id; }
+              else if (t === 0x8CA9) this.curDrawFbo = id;
+              else if (t === 0x8CA8) this.curReadFbo = id;
+              gl.bindFramebuffer(t, id ? (this.fbos.get(id) || null) : null);
+              break;
+            }
             case 133: { const t = u32(), att = u32(), tt = u32(), tid = u32(), lv = i32(); gl.framebufferTexture2D(t, att, tt, tid ? (this.textures.get(tid) || null) : null, lv); break; }
             case 135: { const t = u32(), att = u32(), rt = u32(), rid = u32(); gl.framebufferRenderbuffer(t, att, rt, rid ? (this.rbos.get(rid) || null) : null); break; }
             case 136: { const n = u32(), arr = []; for (let i = 0; i < n; i++) arr.push(u32()); gl.drawBuffers(arr); break; }
             case 137: { gl.readBuffer(u32()); break; }
             case 138: { gl.blitFramebuffer(i32(), i32(), i32(), i32(), i32(), i32(), i32(), i32(), u32(), u32()); break; }
-            case 139: { const t = u32(), n = u32(), arr = []; for (let i = 0; i < n; i++) arr.push(u32()); gl.invalidateFramebuffer(t, arr); break; }
+            case 139: {
+              const t = u32(), n = u32(), arr = [];
+              const isDef = (t === 0x8CA8) ? (this.curReadFbo === 0) : (this.curDrawFbo === 0);
+              for (let i = 0; i < n; i++) {
+                let a = u32();
+                if (isDef) {
+                  if (a === 0x8CE0) a = 0x1800; // COLOR_ATTACHMENT0 -> COLOR
+                  else if (a === 0x8D00) a = 0x1801; // DEPTH_ATTACHMENT -> DEPTH
+                  else if (a === 0x8D20) a = 0x1802; // STENCIL_ATTACHMENT -> STENCIL
+                  else if (a === 0x821A) a = 0x1801; // DEPTH_STENCIL_ATTACHMENT -> DEPTH
+                }
+                arr.push(a);
+              }
+              gl.invalidateFramebuffer(t, arr);
+              break;
+            }
             case 140: { const n = u32(); for (let i = 0; i < n; i++) this.rbos.set(u32(), gl.createRenderbuffer()); break; }
             case 141: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), r = this.rbos.get(id); if (r) { gl.deleteRenderbuffer(r); this.rbos.delete(id); } } break; }
             case 142: { const t = u32(), id = u32(); gl.bindRenderbuffer(t, id ? (this.rbos.get(id) || null) : null); break; }
@@ -1124,6 +1198,17 @@
               this.stats.unk++;
               console.warn("Unknown GLES opcode:", op, "at offset", p - 2);
               return;
+          }
+          if (this.stats.errOps.length < 6) {
+            const e = gl.getError();
+            if (e) {
+              this.stats.glErr = e;
+              const tag = `${op}:${e}`;
+              if (!this.stats.errOps.includes(tag)) {
+                this.stats.errOps.push(tag);
+                this.stats.lastErr = this.stats.errOps.join(",");
+              }
+            }
           }
         }
       }
@@ -1246,7 +1331,19 @@
         const s = glesExecutor.stats;
         const e = glesExecutor.gl.getError();
         if (e) s.glErr = e;
-        diagEl.textContent = `bs:${s.bs} sh:${s.shOk}/${s.shErr}err pr:${s.prOk}/${s.prErr}err tex:${glesExecutor.textures.size} buf:${glesExecutor.buffers.size} dr:${s.draws} unk:${s.unk} glErr:${s.glErr} ${s.lastErr}`;
+        let pxStr = "";
+        if (isGles) {
+          try {
+            const g = glesExecutor.gl;
+            const px = new Uint8Array(4);
+            const prevFb = g.getParameter(g.FRAMEBUFFER_BINDING);
+            g.bindFramebuffer(g.FRAMEBUFFER, null);
+            g.readPixels(Math.floor(g.canvas.width / 2), Math.floor(g.canvas.height / 2), 1, 1, g.RGBA, g.UNSIGNED_BYTE, px);
+            g.bindFramebuffer(g.FRAMEBUFFER, prevFb);
+            pxStr = ` px:${px[0]},${px[1]},${px[2]}`;
+          } catch (ex) {}
+        }
+        diagEl.textContent = `bs:${s.bs} sh:${s.shOk}/${s.shErr}err pr:${s.prOk}/${s.prErr}err tex:${glesExecutor.textures.size} buf:${glesExecutor.buffers.size} dr:${s.draws} unk:${s.unk} glErr:${s.glErr}${pxStr} ${s.lastErr}`;
       }
       fpsCounter = 0;
       bytesCounter = 0;

@@ -81,11 +81,18 @@ public:
                 if (!ctx_blobs_[context_id].insert(h).second) continue;
             }
 
-            // Drop per-frame dynamic/stream VBO orphaning (Unity re-uploads these every frame)
-            if (op == OP_BUFFER_DATA && cmd_len >= 14) {
+            // For per-frame dynamic/stream VBOs (Unity allocates with GL_DYNAMIC_DRAW then
+            // updates via glBufferSubData every frame), keep only the 15-byte allocation header
+            // (has_data=0) so bootstrap creates a properly-sized buffer without bloating RAM.
+            if (op == OP_BUFFER_DATA && cmd_len >= 15) {
                 uint32_t usage = 0;
                 std::memcpy(&usage, data + cmd_start + 10, 4);
                 if (usage == 0x88E0u /* GL_STREAM_DRAW */ || usage == 0x88E8u /* GL_DYNAMIC_DRAW */) {
+                    if (ctx_log.size() + 48 <= kMaxContextLogBytes) {
+                        emitNeededBind(op, data + cmd_start + 2, cmd_len - 2, binds, ctx_log);
+                        ctx_log.insert(ctx_log.end(), data + cmd_start, data + cmd_start + 14);
+                        ctx_log.push_back(0);  // has_data = 0 (allocate size only)
+                    }
                     continue;
                 }
             }
@@ -110,7 +117,14 @@ public:
                 uint32_t tgt = 0, id = 0;
                 std::memcpy(&tgt, data + cmd_start + 2, 4);
                 std::memcpy(&id, data + cmd_start + 6, 4);
-                binds.fbo[tgt] = id;
+                if (tgt == 0x8D40u /* GL_FRAMEBUFFER */) {
+                    binds.fbo[0x8D40u] = id;
+                    binds.fbo[0x8CA9u] = id;  // GL_DRAW_FRAMEBUFFER
+                    binds.fbo[0x8CA8u] = id;  // GL_READ_FRAMEBUFFER
+                } else {
+                    binds.fbo[tgt] = id;
+                    if (tgt == 0x8CA9u) binds.fbo[0x8D40u] = id;
+                }
                 continue;
             }
             if (op == OP_BIND_RENDERBUFFER && cmd_len == 10) {
@@ -160,6 +174,12 @@ public:
         out.reserve(total);
         for (const auto& kv : contexts_) {
             out.insert(out.end(), kv.second.begin(), kv.second.end());
+        }
+        if (!out.empty()) {
+            // Reset default FBO and VAO at end of bootstrap so live frames start cleanly
+            CmdWriter cw(out);
+            cw.op(OP_BIND_FRAMEBUFFER); cw.u32(0x8D40u); cw.u32(0);
+            cw.op(OP_BIND_VERTEX_ARRAY); cw.u32(0);
         }
         return out;
     }
@@ -416,7 +436,12 @@ private:
             uint32_t tgt = 0;
             std::memcpy(&tgt, args, 4);
             auto it = b.fbo.find(tgt);
+            if (it == b.fbo.end()) it = b.fbo.find(0x8D40u);
             if (it != b.fbo.end()) { cw.op(OP_BIND_FRAMEBUFFER); cw.u32(tgt); cw.u32(it->second); }
+        } else if (op == OP_DRAW_BUFFERS) {
+            auto it = b.fbo.find(0x8CA9u);
+            if (it == b.fbo.end()) it = b.fbo.find(0x8D40u);
+            if (it != b.fbo.end()) { cw.op(OP_BIND_FRAMEBUFFER); cw.u32(0x8CA9u); cw.u32(it->second); }
         } else if (op == OP_RENDERBUFFER_STORAGE || op == OP_RENDERBUFFER_STORAGE_MULTISAMPLE) {
             if (b.rbo) { cw.op(OP_BIND_RENDERBUFFER); cw.u32(0x8D41u); cw.u32(b.rbo); }
         } else if (op == OP_VERTEX_ATTRIB_POINTER || op == OP_VERTEX_ATTRIB_IPOINTER ||
