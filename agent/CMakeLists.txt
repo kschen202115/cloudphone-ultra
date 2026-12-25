@@ -21,6 +21,11 @@ find_package(LibDataChannel REQUIRED)
 find_package(Threads REQUIRED)
 
 add_executable(cloudphone_agent cloudphone_agent.cpp)
+# Shared protocol headers live in sibling directories (audio_patch, hwc_patch).
+target_include_directories(cloudphone_agent PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../audio_patch
+    ${CMAKE_CURRENT_SOURCE_DIR}/../hwc_patch
+)
 if(TARGET PkgConfig::X264)
     target_link_libraries(cloudphone_agent PRIVATE
         PkgConfig::X264
