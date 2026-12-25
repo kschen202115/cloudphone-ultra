@@ -152,6 +152,42 @@ EGL_EXPORT EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_displ
     return vegl().fake_display;
 }
 
+EGL_EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native_display,
+                                               const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLDisplay (*)(EGLenum, void*, const EGLint*)>(
+            "eglGetPlatformDisplayEXT");
+        return fn ? fn(platform, native_display, attrib_list) : EGL_NO_DISPLAY;
+    }
+    (void)platform;
+    (void)native_display;
+    (void)attrib_list;
+    return vegl().fake_display;
+}
+
+EGL_EXPORT EGLSurface eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig config,
+                                                        void* native_window,
+                                                        const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLConfig, void*, const EGLint*)>(
+            "eglCreatePlatformWindowSurfaceEXT");
+        return fn ? fn(dpy, config, native_window, attrib_list) : EGL_NO_SURFACE;
+    }
+    return eglCreateWindowSurface(dpy, config, reinterpret_cast<EGLNativeWindowType>(native_window), attrib_list);
+}
+
+EGL_EXPORT EGLSurface eglCreatePlatformPixmapSurfaceEXT(EGLDisplay dpy, EGLConfig config,
+                                                        void* native_pixmap,
+                                                        const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLConfig, void*, const EGLint*)>(
+            "eglCreatePlatformPixmapSurfaceEXT");
+        return fn ? fn(dpy, config, native_pixmap, attrib_list) : EGL_NO_SURFACE;
+    }
+    (void)dpy; (void)config; (void)native_pixmap; (void)attrib_list;
+    return EGL_NO_SURFACE;
+}
+
 EGL_EXPORT EGLBoolean eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
     if (!gles::isProcessOffloaded()) {
         static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLint*, EGLint*)>("eglInitialize");
@@ -266,7 +302,37 @@ EGL_EXPORT EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
     if (!gles::isProcessOffloaded()) {
         static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLConfig, EGLNativeWindowType,
                                                      const EGLint*)>("eglCreateWindowSurface");
-        return fn ? fn(dpy, config, win, attrib_list) : EGL_NO_SURFACE;
+        if (!fn) return EGL_NO_SURFACE;
+        EGLSurface s = fn(dpy, config, win, attrib_list);
+        if (s == EGL_NO_SURFACE && win) {
+            // If Android libEGL pre-connected NATIVE_WINDOW_API_EGL (1), disconnect once and retry
+            // so ANGLE's Vulkan surface can connect cleanly.
+            struct MinNativeWindow {
+                uint32_t magic;
+                uint32_t version;
+                void* reserved[4];
+                void (*incRef)(void*);
+                void (*decRef)(void*);
+                uint32_t flags;
+                int minSwapInterval;
+                int maxSwapInterval;
+                float xdpi;
+                float ydpi;
+                intptr_t oem[4];
+                int (*setSwapInterval)(void*, int);
+                int (*dequeueBuffer_DEPRECATED)(void*, void**);
+                int (*lockBuffer_DEPRECATED)(void*, void*);
+                int (*queueBuffer_DEPRECATED)(void*, void*);
+                int (*query)(const void*, int, int*);
+                int (*perform)(void*, int, ...);
+            };
+            auto* nw = reinterpret_cast<MinNativeWindow*>(win);
+            if (nw->perform) {
+                nw->perform(nw, 14 /* NATIVE_WINDOW_API_DISCONNECT */, 1 /* NATIVE_WINDOW_API_EGL */);
+                s = fn(dpy, config, win, attrib_list);
+            }
+        }
+        return s;
     }
     (void)attrib_list;
     auto surf = std::make_unique<VirtualSurface>();
