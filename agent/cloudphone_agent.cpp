@@ -113,6 +113,8 @@ struct alignas(64) ShmFrameHeader {
     uint32_t damage_y;
     uint32_t damage_w;
     uint32_t damage_h;
+    uint32_t pad0;
+    std::atomic<uint64_t> write_seq;
 };
 static_assert(sizeof(ShmFrameHeader) == 64, "ShmFrameHeader layout mismatch");
 }  // namespace hwcfast
