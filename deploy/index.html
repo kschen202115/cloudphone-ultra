@@ -124,14 +124,42 @@
       -webkit-user-select: none;
     }
     .video-wrap video {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .video-wrap canvas {
       flex: 0 0 auto;
       display: block;
       background: #000;
       pointer-events: none;
       user-select: none;
       -webkit-user-select: none;
-      object-fit: fill;
       transform-origin: center center;
+    }
+    .https-banner {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 6px 12px;
+      background: #2b2208;
+      border-bottom: 1px solid #6b5312;
+      color: #ffd866;
+      font-size: 12px;
+    }
+    .https-banner.visible { display: flex; }
+    .https-banner button {
+      background: #d99b16;
+      color: #111;
+      border: 0;
+      border-radius: 6px;
+      padding: 3px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
     }
 
     .controls {
@@ -256,8 +284,13 @@
 </head>
 <body>
   <div class="topbar">
-    <div class="title">CloudPhone · <span id="spec-label">720×1280 @ 25fps</span></div>
+    <div class="title">CloudPhone · <span id="spec-label">720×1280</span> · <span id="gpu-badge">初始化 GPU…</span></div>
     <div id="status">未连接</div>
+  </div>
+
+  <div class="https-banner" id="https-banner">
+    <span>当前为 HTTP 非安全上下文，浏览器禁用 WebGPU（已回退 WebGL2）</span>
+    <button id="btn-go-https" type="button">切换 HTTPS 启用 WebGPU</button>
   </div>
 
   <div class="auth-row" id="auth-row">
@@ -269,6 +302,7 @@
     <div class="stage" id="stage">
       <div class="video-wrap" id="video-wrap">
         <video id="screen" autoplay playsinline muted></video>
+        <canvas id="glcanvas"></canvas>
       </div>
     </div>
 
@@ -314,12 +348,24 @@
     const stage = document.getElementById("stage");
     const videoWrap = document.getElementById("video-wrap");
     const video = document.getElementById("screen");
+    const glCanvas = document.getElementById("glcanvas");
     const statusEl = document.getElementById("status");
     const specLabelEl = document.getElementById("spec-label");
+    const gpuBadgeEl = document.getElementById("gpu-badge");
+    const httpsBanner = document.getElementById("https-banner");
+    const btnGoHttps = document.getElementById("btn-go-https");
     const authRow = document.getElementById("auth-row");
     const passInput = document.getElementById("turn-pass");
     const unlockBtn = document.getElementById("btn-unlock");
     const btnRotate = document.getElementById("btn-rotate");
+
+    if (!window.isSecureContext && location.protocol === "http:" && httpsBanner) {
+      httpsBanner.classList.add("visible");
+      btnGoHttps.addEventListener("click", () => {
+        const port = location.port ? `:${location.port}` : ":8080";
+        location.href = `https://${location.hostname}${port}${location.pathname}${location.search}`;
+      });
+    }
 
     let W = CONFIG.W, H = CONFIG.H;
     let rotation = Number(localStorage.getItem("cloudphone_rotation")) || 0;
@@ -330,21 +376,855 @@
 
     let pc = null;
     let dc = null;
+    let layerDc = null;
+    let glesDc = null;
     let currentSession = 0;
 
     function setStatus(text) { statusEl.textContent = text; }
+    function setGpuBadge(text) { if (gpuBadgeEl) gpuBadgeEl.textContent = text; }
 
     function setAuthVisible(visible) {
       authRow.classList.toggle("hidden", !visible);
       updateLayout();
     }
 
+    // =========================================================================
+    // LZ4 block decoder (matches gles_protocol.h & client_render_protocol.h)
+    // =========================================================================
+    function lz4Decompress(src, dstLen) {
+      const dst = new Uint8Array(dstLen);
+      let ip = 0, op = 0;
+      const iend = src.length;
+      while (ip < iend) {
+        const token = src[ip++];
+        let litLen = token >>> 4;
+        if (litLen === 15) {
+          let s;
+          do { s = src[ip++]; litLen += s; } while (s === 255 && ip < iend);
+        }
+        if (litLen > 0) {
+          dst.set(src.subarray(ip, ip + litLen), op);
+          ip += litLen;
+          op += litLen;
+        }
+        if (ip >= iend) break;
+        const offset = src[ip] | (src[ip + 1] << 8);
+        ip += 2;
+        if (offset === 0 || offset > op) throw new Error("LZ4 bad offset");
+        let matchLen = (token & 0x0f) + 4;
+        if ((token & 0x0f) === 15) {
+          let s;
+          do { s = src[ip++]; matchLen += s; } while (s === 255 && ip < iend);
+        }
+        let cp = op - offset;
+        for (let i = 0; i < matchLen; i++) dst[op++] = dst[cp++];
+      }
+      return dst;
+    }
+
+    // =========================================================================
+    // HWC2 SceneFrame parser (client_render_protocol.h)
+    //   blend: 1=NONE, 2=PREMULTIPLIED, 3=COVERAGE
+    // =========================================================================
+    function parseSceneFrame(buf) {
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      if (buf.byteLength < 32) return null;
+      const magic = dv.getUint32(0, true);
+      if (magic !== 0x4E454353) return null; // "SCEN"
+      const flags = dv.getUint16(6, true);
+      const width = dv.getUint32(8, true);
+      const height = dv.getUint32(12, true);
+      const layerCount = dv.getUint32(16, true);
+      let off = 32;
+      const layers = [];
+      for (let i = 0; i < layerCount; i++) {
+        if (off + 80 > buf.byteLength) return null;
+        const layer = {
+          id: dv.getUint32(off + 0, true),
+          flags: dv.getUint32(off + 4, true),
+          frameL: dv.getInt32(off + 8, true),
+          frameT: dv.getInt32(off + 12, true),
+          frameW: dv.getInt32(off + 16, true),
+          frameH: dv.getInt32(off + 20, true),
+          cropL: dv.getInt32(off + 24, true),
+          cropT: dv.getInt32(off + 28, true),
+          cropR: dv.getInt32(off + 32, true),
+          cropB: dv.getInt32(off + 36, true),
+          bufW: dv.getUint32(off + 40, true),
+          bufH: dv.getUint32(off + 44, true),
+          stridePx: dv.getUint32(off + 48, true),
+          transform: dv.getInt32(off + 52, true),
+          blend: dv.getInt32(off + 56, true),
+          planeAlpha: dv.getUint32(off + 60, true) / 255.0,
+          colorRgba: dv.getUint32(off + 64, true),
+          contentCount: dv.getUint32(off + 68, true),
+          rects: []
+        };
+        off += 80;
+        for (let r = 0; r < layer.contentCount; r++) {
+          if (off + 32 > buf.byteLength) return null;
+          const rx = dv.getInt32(off + 0, true);
+          const ry = dv.getInt32(off + 4, true);
+          const rw = dv.getUint32(off + 8, true);
+          const rh = dv.getUint32(off + 12, true);
+          const rawBytes = dv.getUint32(off + 16, true);
+          const compBytes = dv.getUint32(off + 20, true);
+          const codec = dv.getUint32(off + 24, true);
+          off += 32;
+          if (off + compBytes > buf.byteLength) return null;
+          const payload = buf.subarray(off, off + compBytes);
+          off += compBytes;
+          const rgba = (codec === 1) ? lz4Decompress(payload, rawBytes) : payload;
+          layer.rects.push({ x: rx, y: ry, w: rw, h: rh, rgba });
+        }
+        layers.push(layer);
+      }
+      return { flags, width, height, layers };
+    }
+
+    // =========================================================================
+    // WebGPU Native Compositor (WGSL, exact HWC2 blend modes 1/2/3 + GLES blit)
+    // =========================================================================
+    class WebGpuRenderer {
+      constructor(canvas, device, format) {
+        this.canvas = canvas;
+        this.device = device;
+        this.format = format;
+        this.ctx = canvas.getContext("webgpu");
+        this.ctx.configure({ device, format, alphaMode: "opaque" });
+        this.textures = new Map();
+        this.blitTex = null;
+        this.blitW = 0;
+        this.blitH = 0;
+        this.sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+
+        const wgsl = `
+          struct Params {
+            dstRect: vec4<f32>,
+            uvRect: vec4<f32>,
+            color: vec4<f32>,
+            flags: vec4<f32>,
+          };
+          @group(0) @binding(0) var<uniform> u: Params;
+          @group(0) @binding(1) var samp: sampler;
+          @group(0) @binding(2) var tex: texture_2d<f32>;
+
+          struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
+          @vertex fn vs(@builtin(vertex_index) vid: u32) -> VOut {
+            var q = array<vec2<f32>, 6>(
+              vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+              vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0)
+            );
+            let p = q[vid];
+            let ndcX = (u.dstRect.x + p.x * u.dstRect.z) * 2.0 - 1.0;
+            let ndcY = 1.0 - (u.dstRect.y + p.y * u.dstRect.w) * 2.0;
+            var tc = p;
+            let tr = i32(u.flags.w + 0.5);
+            if ((tr & 1) != 0) { tc.x = 1.0 - tc.x; }
+            if ((tr & 2) != 0) { tc.y = 1.0 - tc.y; }
+            if ((tr & 4) != 0) { tc = vec2<f32>(tc.y, 1.0 - tc.x); }
+            var out: VOut;
+            out.pos = vec4<f32>(ndcX, ndcY, 0.0, 1.0);
+            out.uv = vec2<f32>(
+              mix(u.uvRect.x, u.uvRect.z, tc.x),
+              mix(u.uvRect.y, u.uvRect.w, tc.y)
+            );
+            return out;
+          }
+
+          @fragment fn fs(in: VOut) -> @location(0) vec4<f32> {
+            let pa = u.flags.y;
+            if (u.flags.z > 0.5) {
+              return vec4<f32>(u.color.rgb * u.color.a * pa, u.color.a * pa);
+            }
+            let s = textureSample(tex, samp, in.uv);
+            let bm = i32(u.flags.x + 0.5);
+            if (bm == 1) {
+              return vec4<f32>(s.rgb * pa, 1.0);
+            } else if (bm == 2) {
+              return vec4<f32>(s.rgb * pa, s.a * pa);
+            } else {
+              let a = s.a * pa;
+              return vec4<f32>(s.rgb * a, a);
+            }
+          }
+        `;
+        const mod = device.createShaderModule({ code: wgsl });
+        const bgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+            { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} }
+          ]
+        });
+        const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+        this.bgl = bgl;
+        this.pipeOpaque = device.createRenderPipeline({
+          layout,
+          vertex: { module: mod, entryPoint: "vs" },
+          fragment: { module: mod, entryPoint: "fs", targets: [{ format }] }
+        });
+        this.pipeBlend = device.createRenderPipeline({
+          layout,
+          vertex: { module: mod, entryPoint: "vs" },
+          fragment: {
+            module: mod,
+            entryPoint: "fs",
+            targets: [{
+              format,
+              blend: {
+                color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" }
+              }
+            }]
+          }
+        });
+        this.dummyTex = device.createTexture({
+          size: [1, 1], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+        });
+        device.queue.writeTexture({ texture: this.dummyTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1]);
+      }
+
+      renderScene(scene) {
+        if (this.canvas.width !== scene.width || this.canvas.height !== scene.height) {
+          this.canvas.width = scene.width;
+          this.canvas.height = scene.height;
+          W = scene.width; H = scene.height;
+          updateLayout();
+        }
+        const alive = new Set();
+        for (const l of scene.layers) {
+          alive.add(l.id);
+          if ((l.flags & 3) !== 0 || l.bufW === 0 || l.bufH === 0) continue;
+          let rec = this.textures.get(l.id);
+          if (!rec || rec.w !== l.bufW || rec.h !== l.bufH || (l.flags & 8)) {
+            if (rec) rec.tex.destroy();
+            const tex = this.device.createTexture({
+              size: [l.bufW, l.bufH],
+              format: "rgba8unorm",
+              usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+            });
+            rec = { tex, w: l.bufW, h: l.bufH };
+            this.textures.set(l.id, rec);
+          }
+          for (const r of l.rects) {
+            this.device.queue.writeTexture(
+              { texture: rec.tex, origin: [r.x, r.y, 0] },
+              r.rgba,
+              { bytesPerRow: r.w * 4 },
+              [r.w, r.h, 1]
+            );
+          }
+        }
+        for (const [id, rec] of this.textures) {
+          if (!alive.has(id)) { rec.tex.destroy(); this.textures.delete(id); }
+        }
+
+        const enc = this.device.createCommandEncoder();
+        const pass = enc.beginRenderPass({
+          colorAttachments: [{
+            view: this.ctx.getCurrentTexture().createView(),
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            loadOp: "clear",
+            storeOp: "store"
+          }]
+        });
+        for (const l of scene.layers) {
+          if ((l.flags & 2) || l.frameW <= 0 || l.frameH <= 0) continue;
+          const isSolid = (l.flags & 1) !== 0;
+          const rec = isSolid ? null : this.textures.get(l.id);
+          if (!isSolid && !rec) continue;
+          const ubuf = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          const f = new Float32Array(16);
+          f[0] = l.frameL / scene.width;
+          f[1] = l.frameT / scene.height;
+          f[2] = l.frameW / scene.width;
+          f[3] = l.frameH / scene.height;
+          if (!isSolid) {
+            f[4] = l.cropL / l.bufW;
+            f[5] = l.cropT / l.bufH;
+            f[6] = l.cropR / l.bufW;
+            f[7] = l.cropB / l.bufH;
+          }
+          f[8] = (l.colorRgba & 255) / 255;
+          f[9] = ((l.colorRgba >>> 8) & 255) / 255;
+          f[10] = ((l.colorRgba >>> 16) & 255) / 255;
+          f[11] = ((l.colorRgba >>> 24) & 255) / 255;
+          f[12] = l.blend || 1;
+          f[13] = l.planeAlpha;
+          f[14] = isSolid ? 1 : 0;
+          f[15] = l.transform;
+          this.device.queue.writeBuffer(ubuf, 0, f);
+          const bg = this.device.createBindGroup({
+            layout: this.bgl,
+            entries: [
+              { binding: 0, resource: { buffer: ubuf } },
+              { binding: 1, resource: this.sampler },
+              { binding: 2, resource: (isSolid ? this.dummyTex : rec.tex).createView() }
+            ]
+          });
+          const useBlend = isSolid || l.blend !== 1 || l.planeAlpha < 0.999;
+          pass.setPipeline(useBlend ? this.pipeBlend : this.pipeOpaque);
+          pass.setBindGroup(0, bg);
+          pass.draw(6);
+        }
+        pass.end();
+        this.device.queue.submit([enc.finish()]);
+      }
+
+      presentExternalCanvas(srcCanvas) {
+        const w = srcCanvas.width, h = srcCanvas.height;
+        if (w <= 0 || h <= 0) return;
+        if (this.canvas.width !== w || this.canvas.height !== h) {
+          this.canvas.width = w;
+          this.canvas.height = h;
+          W = w; H = h;
+          updateLayout();
+        }
+        if (!this.blitTex || this.blitW !== w || this.blitH !== h) {
+          if (this.blitTex) this.blitTex.destroy();
+          this.blitTex = this.device.createTexture({
+            size: [w, h],
+            format: "rgba8unorm",
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
+          });
+          this.blitW = w; this.blitH = h;
+        }
+        this.device.queue.copyExternalImageToTexture(
+          { source: srcCanvas },
+          { texture: this.blitTex },
+          [w, h]
+        );
+        const ubuf = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const f = new Float32Array([0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]);
+        this.device.queue.writeBuffer(ubuf, 0, f);
+        const bg = this.device.createBindGroup({
+          layout: this.bgl,
+          entries: [
+            { binding: 0, resource: { buffer: ubuf } },
+            { binding: 1, resource: this.sampler },
+            { binding: 2, resource: this.blitTex.createView() }
+          ]
+        });
+        const enc = this.device.createCommandEncoder();
+        const pass = enc.beginRenderPass({
+          colorAttachments: [{
+            view: this.ctx.getCurrentTexture().createView(),
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            loadOp: "clear",
+            storeOp: "store"
+          }]
+        });
+        pass.setPipeline(this.pipeOpaque);
+        pass.setBindGroup(0, bg);
+        pass.draw(6);
+        pass.end();
+        this.device.queue.submit([enc.finish()]);
+      }
+    }
+
+    // =========================================================================
+    // WebGL2 Layer Compositor Fallback (fixed HWC2 blend modes 1/2/3)
+    // =========================================================================
+    class WebGlLayerCompositor {
+      constructor(gl) {
+        this.gl = gl;
+        this.textures = new Map();
+        const vs = `#version 300 es
+          in vec2 aPos;
+          uniform vec4 uDstRect;
+          uniform vec4 uUvRect;
+          uniform int uTransform;
+          out vec2 vUv;
+          void main() {
+            vec2 ndc = vec2((uDstRect.x + aPos.x * uDstRect.z) * 2.0 - 1.0,
+                            1.0 - (uDstRect.y + aPos.y * uDstRect.w) * 2.0);
+            gl_Position = vec4(ndc, 0.0, 1.0);
+            vec2 tc = aPos;
+            if ((uTransform & 1) != 0) tc.x = 1.0 - tc.x;
+            if ((uTransform & 2) != 0) tc.y = 1.0 - tc.y;
+            if ((uTransform & 4) != 0) tc = vec2(tc.y, 1.0 - tc.x);
+            vUv = mix(uUvRect.xy, uUvRect.zw, tc);
+          }`;
+        const fs = `#version 300 es
+          precision mediump float;
+          in vec2 vUv;
+          uniform sampler2D uTex;
+          uniform vec4 uColor;
+          uniform int uBlend;
+          uniform float uPlaneAlpha;
+          uniform int uSolid;
+          out vec4 fragColor;
+          void main() {
+            if (uSolid != 0) {
+              float a = uColor.a * uPlaneAlpha;
+              fragColor = vec4(uColor.rgb * a, a);
+              return;
+            }
+            vec4 s = texture(uTex, vUv);
+            if (uBlend == 1) {
+              fragColor = vec4(s.rgb * uPlaneAlpha, 1.0);
+            } else if (uBlend == 2) {
+              fragColor = vec4(s.rgb * uPlaneAlpha, s.a * uPlaneAlpha);
+            } else {
+              float a = s.a * uPlaneAlpha;
+              fragColor = vec4(s.rgb * a, a);
+            }
+          }`;
+        const compile = (t, src) => {
+          const sh = gl.createShader(t);
+          gl.shaderSource(sh, src);
+          gl.compileShader(sh);
+          return sh;
+        };
+        this.prog = gl.createProgram();
+        gl.attachShader(this.prog, compile(gl.VERTEX_SHADER, vs));
+        gl.attachShader(this.prog, compile(gl.FRAGMENT_SHADER, fs));
+        gl.bindAttribLocation(this.prog, 0, "aPos");
+        gl.linkProgram(this.prog);
+        this.vao = gl.createVertexArray();
+        this.vbo = gl.createBuffer();
+        gl.bindVertexArray(this.vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 1,0, 1,1, 0,1]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindVertexArray(null);
+      }
+
+      renderScene(scene) {
+        const gl = this.gl;
+        if (gl.canvas.width !== scene.width || gl.canvas.height !== scene.height) {
+          gl.canvas.width = scene.width;
+          gl.canvas.height = scene.height;
+          W = scene.width; H = scene.height;
+          updateLayout();
+        }
+        const alive = new Set();
+        for (const l of scene.layers) {
+          alive.add(l.id);
+          if ((l.flags & 3) !== 0 || l.bufW === 0 || l.bufH === 0) continue;
+          let rec = this.textures.get(l.id);
+          if (!rec || rec.w !== l.bufW || rec.h !== l.bufH || (l.flags & 8)) {
+            if (rec) gl.deleteTexture(rec.tex);
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, l.bufW, l.bufH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            rec = { tex, w: l.bufW, h: l.bufH };
+            this.textures.set(l.id, rec);
+          }
+          gl.bindTexture(gl.TEXTURE_2D, rec.tex);
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+          for (const r of l.rects) {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, r.w, r.h, gl.RGBA, gl.UNSIGNED_BYTE, r.rgba);
+          }
+        }
+        for (const [id, rec] of this.textures) {
+          if (!alive.has(id)) { gl.deleteTexture(rec.tex); this.textures.delete(id); }
+        }
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, scene.width, scene.height);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.clearColor(0, 0, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(this.prog);
+        gl.bindVertexArray(this.vao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.uniform1i(gl.getUniformLocation(this.prog, "uTex"), 0);
+
+        for (const l of scene.layers) {
+          if ((l.flags & 2) || l.frameW <= 0 || l.frameH <= 0) continue;
+          const isSolid = (l.flags & 1) !== 0;
+          const rec = isSolid ? null : this.textures.get(l.id);
+          if (!isSolid && !rec) continue;
+          const useBlend = isSolid || l.blend !== 1 || l.planeAlpha < 0.999;
+          if (useBlend) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          } else {
+            gl.disable(gl.BLEND);
+          }
+          gl.uniform4f(gl.getUniformLocation(this.prog, "uDstRect"),
+            l.frameL / scene.width, l.frameT / scene.height, l.frameW / scene.width, l.frameH / scene.height);
+          gl.uniform4f(gl.getUniformLocation(this.prog, "uUvRect"),
+            isSolid ? 0 : l.cropL / l.bufW, isSolid ? 0 : l.cropT / l.bufH,
+            isSolid ? 1 : l.cropR / l.bufW, isSolid ? 1 : l.cropB / l.bufH);
+          gl.uniform4f(gl.getUniformLocation(this.prog, "uColor"),
+            (l.colorRgba & 255) / 255, ((l.colorRgba >>> 8) & 255) / 255,
+            ((l.colorRgba >>> 16) & 255) / 255, ((l.colorRgba >>> 24) & 255) / 255);
+          gl.uniform1i(gl.getUniformLocation(this.prog, "uBlend"), l.blend || 1);
+          gl.uniform1f(gl.getUniformLocation(this.prog, "uPlaneAlpha"), l.planeAlpha);
+          gl.uniform1i(gl.getUniformLocation(this.prog, "uSolid"), isSolid ? 1 : 0);
+          gl.uniform1i(gl.getUniformLocation(this.prog, "uTransform"), l.transform);
+          if (!isSolid) gl.bindTexture(gl.TEXTURE_2D, rec.tex);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        }
+        gl.bindVertexArray(null);
+      }
+    }
+
+    // =========================================================================
+    // Remote OpenGL ES 2.0/3.0 Command Stream Executor (gles_protocol.h)
+    // =========================================================================
+    class GlesCommandExecutor {
+      constructor(gl, onSwap) {
+        this.gl = gl;
+        this.onSwap = onSwap;
+        this.shaders = new Map();
+        this.programs = new Map();
+        this.uniformLocs = new Map();
+        this.buffers = new Map();
+        this.textures = new Map();
+        this.samplers = new Map();
+        this.fbos = new Map();
+        this.rbos = new Map();
+        this.vaos = new Map();
+        this.blobs = new Map();
+        this.curProgId = 0;
+        this.scratchVbos = new Map();
+        this.scratchIbo = gl.createBuffer();
+        this.decoder = new TextDecoder();
+      }
+
+      getUniformLoc(loc) {
+        const m = this.uniformLocs.get(this.curProgId);
+        return m ? (m.get(loc) || null) : null;
+      }
+
+      probeCapsPayload() {
+        const gl = this.gl;
+        const buf = new ArrayBuffer(8 + 64);
+        const dv = new DataView(buf);
+        dv.setUint8(0, 2); // kDcTypeHelloCaps
+        const vals = [
+          gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096,
+          gl.getParameter(gl.MAX_CUBE_MAP_TEXTURE_SIZE) || 4096,
+          gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) || 256,
+          gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 4096,
+          gl.getParameter(gl.MAX_VERTEX_ATTRIBS) || 16,
+          gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS) || 256,
+          gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS) || 256,
+          gl.getParameter(gl.MAX_VARYING_VECTORS) || 15,
+          gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS) || 32,
+          gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) || 16,
+          gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) || 16,
+          gl.getParameter(gl.MAX_DRAW_BUFFERS) || 4,
+          gl.getParameter(gl.MAX_COLOR_ATTACHMENTS) || 4,
+          gl.getParameter(gl.MAX_UNIFORM_BUFFER_BINDINGS) || 24,
+          gl.getParameter(gl.MAX_SAMPLES) || 4
+        ];
+        let extMask = 0;
+        if (gl.getExtension("WEBGL_compressed_texture_etc")) extMask |= 1;
+        if (gl.getExtension("WEBGL_compressed_texture_astc")) extMask |= 2;
+        if (gl.getExtension("WEBGL_compressed_texture_s3tc")) extMask |= 4;
+        if (gl.getExtension("EXT_color_buffer_float")) extMask |= 8;
+        if (gl.getExtension("EXT_texture_filter_anisotropic")) extMask |= 16;
+        if (gl.getExtension("EXT_color_buffer_half_float")) extMask |= 32;
+        vals.push(extMask);
+        for (let i = 0; i < 16; i++) dv.setUint32(8 + i * 4, vals[i], true);
+        return buf;
+      }
+
+      executeBatch(bytes) {
+        const gl = this.gl;
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        let p = 0;
+        const len = bytes.byteLength;
+        const u8 = () => bytes[p++];
+        const u16 = () => { const v = dv.getUint16(p, true); p += 2; return v; };
+        const i32 = () => { const v = dv.getInt32(p, true); p += 4; return v; };
+        const u32 = () => { const v = dv.getUint32(p, true); p += 4; return v; };
+        const f32 = () => { const v = dv.getFloat32(p, true); p += 4; return v; };
+        const hashKey = () => { const lo = u32(); const hi = u32(); return `${hi}_${lo}`; };
+        const str = () => { const n = u32(); const s = this.decoder.decode(bytes.subarray(p, p + n)); p += n; return s; };
+        const slice = () => { const n = u32(); const s = bytes.subarray(p, p + n); p += n; return s; };
+        const f32Arr = (cnt) => { const out = new Float32Array(cnt); for (let i = 0; i < cnt; i++) out[i] = f32(); return out; };
+        const i32Arr = (cnt) => { const out = new Int32Array(cnt); for (let i = 0; i < cnt; i++) out[i] = i32(); return out; };
+        const u32Arr = (cnt) => { const out = new Uint32Array(cnt); for (let i = 0; i < cnt; i++) out[i] = u32(); return out; };
+        const readMaybeBlob = () => {
+          const mode = u8();
+          if (mode === 0) { const s = slice(); return { mode: 0, data: s.length ? s : null }; }
+          if (mode === 1) { const k = hashKey(); return { mode: 1, data: this.blobs.get(k) || null }; }
+          if (mode === 2) { return { mode: 2, pboOff: u32() }; }
+          return { mode: 0, data: null };
+        };
+
+        while (p + 2 <= len) {
+          const op = u16();
+          switch (op) {
+            case 0: break;
+            case 1: u32(); u32(); break;
+            case 2: u32(); break;
+            case 3: { u32(); const w = u32(), h = u32(); if (w > 0 && h > 0 && (gl.canvas.width !== w || gl.canvas.height !== h)) { gl.canvas.width = w; gl.canvas.height = h; } break; }
+            case 4: { const w = u32(), h = u32(); if (w > 0 && h > 0) { gl.canvas.width = w; gl.canvas.height = h; } break; }
+            case 5: { const w = u32(), h = u32(), seq = u32(); if (this.onSwap) this.onSwap(w, h, seq); break; }
+            case 20: { const id = u32(), t = u32(); this.shaders.set(id, gl.createShader(t)); break; }
+            case 21: { const id = u32(), s = str(); const sh = this.shaders.get(id); if (sh) gl.shaderSource(sh, s); break; }
+            case 22: { const id = u32(); const sh = this.shaders.get(id); if (sh) gl.compileShader(sh); break; }
+            case 23: { const id = u32(); const sh = this.shaders.get(id); if (sh) { gl.deleteShader(sh); this.shaders.delete(id); } break; }
+            case 24: { const id = u32(); this.programs.set(id, gl.createProgram()); break; }
+            case 25: { const pid = u32(), sid = u32(); const pr = this.programs.get(pid), sh = this.shaders.get(sid); if (pr && sh) gl.attachShader(pr, sh); break; }
+            case 26: { const pid = u32(), sid = u32(); const pr = this.programs.get(pid), sh = this.shaders.get(sid); if (pr && sh) gl.detachShader(pr, sh); break; }
+            case 27: { const pid = u32(), idx = u32(), nm = str(); const pr = this.programs.get(pid); if (pr) gl.bindAttribLocation(pr, idx, nm); break; }
+            case 28: {
+              const pid = u32(), pr = this.programs.get(pid);
+              const na = u32();
+              for (let i = 0; i < na; i++) { const nm = str(), loc = i32(); if (pr && loc >= 0) gl.bindAttribLocation(pr, loc, nm); }
+              const nu = u32();
+              const uList = [];
+              for (let i = 0; i < nu; i++) uList.push([str(), i32()]);
+              const nb = u32();
+              for (let i = 0; i < nb; i++) { str(); u32(); }
+              if (pr) {
+                gl.linkProgram(pr);
+                const umap = new Map();
+                for (const [nm, loc] of uList) {
+                  const glLoc = gl.getUniformLocation(pr, nm);
+                  if (glLoc !== null) umap.set(loc, glLoc);
+                }
+                this.uniformLocs.set(pid, umap);
+              }
+              break;
+            }
+            case 29: { const pid = u32(); this.curProgId = pid; gl.useProgram(pid ? (this.programs.get(pid) || null) : null); break; }
+            case 30: { const pid = u32(); const pr = this.programs.get(pid); if (pr) { gl.deleteProgram(pr); this.programs.delete(pid); this.uniformLocs.delete(pid); } break; }
+            case 50: { const l = i32(), c = u32(), v = f32Arr(c); const glL = this.getUniformLoc(l); if (glL) gl.uniform1fv(glL, v); break; }
+            case 51: { const l = i32(), c = u32(), v = f32Arr(c * 2); const glL = this.getUniformLoc(l); if (glL) gl.uniform2fv(glL, v); break; }
+            case 52: { const l = i32(), c = u32(), v = f32Arr(c * 3); const glL = this.getUniformLoc(l); if (glL) gl.uniform3fv(glL, v); break; }
+            case 53: { const l = i32(), c = u32(), v = f32Arr(c * 4); const glL = this.getUniformLoc(l); if (glL) gl.uniform4fv(glL, v); break; }
+            case 54: { const l = i32(), c = u32(), v = i32Arr(c); const glL = this.getUniformLoc(l); if (glL) gl.uniform1iv(glL, v); break; }
+            case 55: { const l = i32(), c = u32(), v = i32Arr(c * 2); const glL = this.getUniformLoc(l); if (glL) gl.uniform2iv(glL, v); break; }
+            case 56: { const l = i32(), c = u32(), v = i32Arr(c * 3); const glL = this.getUniformLoc(l); if (glL) gl.uniform3iv(glL, v); break; }
+            case 57: { const l = i32(), c = u32(), v = i32Arr(c * 4); const glL = this.getUniformLoc(l); if (glL) gl.uniform4iv(glL, v); break; }
+            case 58: { const l = i32(), c = u32(), v = u32Arr(c); const glL = this.getUniformLoc(l); if (glL) gl.uniform1uiv(glL, v); break; }
+            case 61: { const l = i32(), c = u32(), v = u32Arr(c * 4); const glL = this.getUniformLoc(l); if (glL) gl.uniform4uiv(glL, v); break; }
+            case 62: { const l = i32(), c = u32(), tr = u8() !== 0, v = f32Arr(c * 4); const glL = this.getUniformLoc(l); if (glL) gl.uniformMatrix2fv(glL, tr, v); break; }
+            case 63: { const l = i32(), c = u32(), tr = u8() !== 0, v = f32Arr(c * 9); const glL = this.getUniformLoc(l); if (glL) gl.uniformMatrix3fv(glL, tr, v); break; }
+            case 64: { const l = i32(), c = u32(), tr = u8() !== 0, v = f32Arr(c * 16); const glL = this.getUniformLoc(l); if (glL) gl.uniformMatrix4fv(glL, tr, v); break; }
+            case 65: { const pid = u32(), bi = u32(), bp = u32(); const pr = this.programs.get(pid); if (pr) gl.uniformBlockBinding(pr, bi, bp); break; }
+            case 80: { const n = u32(); for (let i = 0; i < n; i++) this.buffers.set(u32(), gl.createBuffer()); break; }
+            case 81: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), b = this.buffers.get(id); if (b) { gl.deleteBuffer(b); this.buffers.delete(id); } } break; }
+            case 82: { const t = u32(), id = u32(); gl.bindBuffer(t, id ? (this.buffers.get(id) || null) : null); break; }
+            case 83: { const t = u32(), idx = u32(), id = u32(); gl.bindBufferBase(t, idx, id ? (this.buffers.get(id) || null) : null); break; }
+            case 84: { const t = u32(), idx = u32(), id = u32(), off = u32(), sz = u32(); gl.bindBufferRange(t, idx, id ? (this.buffers.get(id) || null) : null, off, sz); break; }
+            case 85: { const t = u32(), sz = u32(), usage = u32(), hasData = u8(); if (hasData) { const s = bytes.subarray(p, p + sz); p += sz; gl.bufferData(t, s, usage); } else { gl.bufferData(t, sz, usage); } break; }
+            case 86: { const t = u32(), off = u32(), s = slice(); gl.bufferSubData(t, off, s); break; }
+            case 87: { gl.copyBufferSubData(u32(), u32(), u32(), u32(), u32()); break; }
+            case 88: {
+              const idx = u32(), sz = i32(), type = u32(), norm = u8() !== 0, isInt = u8() !== 0, stride = i32(), s = slice();
+              let vb = this.scratchVbos.get(idx);
+              if (!vb) { vb = gl.createBuffer(); this.scratchVbos.set(idx, vb); }
+              gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+              gl.bufferData(gl.ARRAY_BUFFER, s, gl.STREAM_DRAW);
+              if (isInt) gl.vertexAttribIPointer(idx, sz, type, stride, 0);
+              else gl.vertexAttribPointer(idx, sz, type, norm, stride, 0);
+              break;
+            }
+            case 89: { const s = slice(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.scratchIbo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, s, gl.STREAM_DRAW); break; }
+            case 100: { const n = u32(); for (let i = 0; i < n; i++) this.textures.set(u32(), gl.createTexture()); break; }
+            case 101: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), t = this.textures.get(id); if (t) { gl.deleteTexture(t); this.textures.delete(id); } } break; }
+            case 102: { gl.activeTexture(u32()); break; }
+            case 103: { const t = u32(), id = u32(); gl.bindTexture(t, id ? (this.textures.get(id) || null) : null); break; }
+            case 104: { const t = u32(), lv = i32(), inf = i32(), w = i32(), h = i32(), brd = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, b.pboOff); else gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, b.data); break; }
+            case 105: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, b.pboOff); else if (b.data) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, b.data); break; }
+            case 106: { gl.texStorage2D(u32(), i32(), u32(), i32(), i32()); break; }
+            case 107: { const t = u32(), lv = i32(), inf = u32(), w = i32(), h = i32(), brd = i32(), s = slice(); gl.compressedTexImage2D(t, lv, inf, w, h, brd, s); break; }
+            case 108: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), s = slice(); gl.compressedTexSubImage2D(t, lv, xo, yo, w, h, fmt, s); break; }
+            case 112: { gl.texParameteri(u32(), u32(), i32()); break; }
+            case 113: { gl.texParameterf(u32(), u32(), f32()); break; }
+            case 114: { gl.generateMipmap(u32()); break; }
+            case 115: { gl.pixelStorei(u32(), i32()); break; }
+            case 116: { gl.copyTexImage2D(u32(), i32(), u32(), i32(), i32(), i32(), i32(), i32()); break; }
+            case 117: { gl.copyTexSubImage2D(u32(), i32(), i32(), i32(), i32(), i32(), i32(), i32()); break; }
+            case 118: { const n = u32(); for (let i = 0; i < n; i++) this.samplers.set(u32(), gl.createSampler()); break; }
+            case 119: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), sm = this.samplers.get(id); if (sm) { gl.deleteSampler(sm); this.samplers.delete(id); } } break; }
+            case 120: { const unit = u32(), id = u32(); gl.bindSampler(unit, id ? (this.samplers.get(id) || null) : null); break; }
+            case 121: { const id = u32(), pn = u32(), v = i32(); const sm = this.samplers.get(id); if (sm) gl.samplerParameteri(sm, pn, v); break; }
+            case 122: { const id = u32(), pn = u32(), v = f32(); const sm = this.samplers.get(id); if (sm) gl.samplerParameterf(sm, pn, v); break; }
+            case 130: { const n = u32(); for (let i = 0; i < n; i++) this.fbos.set(u32(), gl.createFramebuffer()); break; }
+            case 131: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), f = this.fbos.get(id); if (f) { gl.deleteFramebuffer(f); this.fbos.delete(id); } } break; }
+            case 132: { const t = u32(), id = u32(); gl.bindFramebuffer(t, id ? (this.fbos.get(id) || null) : null); break; }
+            case 133: { const t = u32(), att = u32(), tt = u32(), tid = u32(), lv = i32(); gl.framebufferTexture2D(t, att, tt, tid ? (this.textures.get(tid) || null) : null, lv); break; }
+            case 135: { const t = u32(), att = u32(), rt = u32(), rid = u32(); gl.framebufferRenderbuffer(t, att, rt, rid ? (this.rbos.get(rid) || null) : null); break; }
+            case 136: { const n = u32(), arr = []; for (let i = 0; i < n; i++) arr.push(u32()); gl.drawBuffers(arr); break; }
+            case 137: { gl.readBuffer(u32()); break; }
+            case 138: { gl.blitFramebuffer(i32(), i32(), i32(), i32(), i32(), i32(), i32(), i32(), u32(), u32()); break; }
+            case 139: { const t = u32(), n = u32(), arr = []; for (let i = 0; i < n; i++) arr.push(u32()); gl.invalidateFramebuffer(t, arr); break; }
+            case 140: { const n = u32(); for (let i = 0; i < n; i++) this.rbos.set(u32(), gl.createRenderbuffer()); break; }
+            case 141: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), r = this.rbos.get(id); if (r) { gl.deleteRenderbuffer(r); this.rbos.delete(id); } } break; }
+            case 142: { const t = u32(), id = u32(); gl.bindRenderbuffer(t, id ? (this.rbos.get(id) || null) : null); break; }
+            case 143: { gl.renderbufferStorage(u32(), u32(), i32(), i32()); break; }
+            case 144: { gl.renderbufferStorageMultisample(u32(), i32(), u32(), i32(), i32()); break; }
+            case 145: { const n = u32(); for (let i = 0; i < n; i++) this.vaos.set(u32(), gl.createVertexArray()); break; }
+            case 146: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), v = this.vaos.get(id); if (v) { gl.deleteVertexArray(v); this.vaos.delete(id); } } break; }
+            case 147: { const id = u32(); gl.bindVertexArray(id ? (this.vaos.get(id) || null) : null); break; }
+            case 160: { gl.enableVertexAttribArray(u32()); break; }
+            case 161: { gl.disableVertexAttribArray(u32()); break; }
+            case 162: { gl.vertexAttribPointer(u32(), i32(), u32(), u8() !== 0, i32(), u32()); break; }
+            case 163: { gl.vertexAttribIPointer(u32(), i32(), u32(), i32(), u32()); break; }
+            case 164: { gl.vertexAttribDivisor(u32(), u32()); break; }
+            case 165: { gl.vertexAttrib4f(u32(), f32(), f32(), f32(), f32()); break; }
+            case 175: { gl.viewport(i32(), i32(), i32(), i32()); break; }
+            case 176: { gl.scissor(i32(), i32(), i32(), i32()); break; }
+            case 177: { gl.enable(u32()); break; }
+            case 178: { gl.disable(u32()); break; }
+            case 179: { gl.clearColor(f32(), f32(), f32(), f32()); break; }
+            case 180: { gl.clearDepth(f32()); break; }
+            case 181: { gl.clearStencil(i32()); break; }
+            case 182: { gl.clear(u32()); break; }
+            case 183: { const b = u32(), db = i32(), n = u32(), v = f32Arr(n); gl.clearBufferfv(b, db, v); break; }
+            case 186: { gl.clearBufferfi(u32(), i32(), f32(), i32()); break; }
+            case 187: { gl.colorMask(u8() !== 0, u8() !== 0, u8() !== 0, u8() !== 0); break; }
+            case 188: { gl.depthMask(u8() !== 0); break; }
+            case 189: { gl.depthFunc(u32()); break; }
+            case 190: { gl.depthRange(f32(), f32()); break; }
+            case 191: { gl.blendFunc(u32(), u32()); break; }
+            case 192: { gl.blendFuncSeparate(u32(), u32(), u32(), u32()); break; }
+            case 193: { gl.blendEquation(u32()); break; }
+            case 194: { gl.blendEquationSeparate(u32(), u32()); break; }
+            case 195: { gl.blendColor(f32(), f32(), f32(), f32()); break; }
+            case 196: { gl.cullFace(u32()); break; }
+            case 197: { gl.frontFace(u32()); break; }
+            case 198: { gl.stencilFunc(u32(), i32(), u32()); break; }
+            case 199: { gl.stencilFuncSeparate(u32(), u32(), i32(), u32()); break; }
+            case 200: { gl.stencilOp(u32(), u32(), u32()); break; }
+            case 201: { gl.stencilOpSeparate(u32(), u32(), u32(), u32()); break; }
+            case 202: { gl.stencilMask(u32()); break; }
+            case 203: { gl.stencilMaskSeparate(u32(), u32()); break; }
+            case 204: { gl.polygonOffset(f32(), f32()); break; }
+            case 205: { gl.lineWidth(f32()); break; }
+            case 220: { gl.drawArrays(u32(), i32(), i32()); break; }
+            case 221: { const m = u32(), c = i32(), ty = u32(), off = u32(); u8(); gl.drawElements(m, c, ty, off); break; }
+            case 222: { gl.drawArraysInstanced(u32(), i32(), i32(), i32()); break; }
+            case 223: { const m = u32(), c = i32(), ty = u32(), off = u32(), ic = i32(); u8(); gl.drawElementsInstanced(m, c, ty, off, ic); break; }
+            case 240: { const k = hashKey(), s = slice(); this.blobs.set(k, new Uint8Array(s)); break; }
+            default:
+              console.warn("Unknown GLES opcode:", op, "at offset", p - 2);
+              return;
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // Unified GPU Backend Initialization (WebGPU first -> WebGL2 fallback)
+    // =========================================================================
+    let gpuBackend = "none";
+    let webgpuRenderer = null;
+    let webglLayerComp = null;
+    let glesExecutor = null;
+    let glesOffscreenCanvas = null;
+    let glesActiveUntil = 0;
+    let fpsCounter = 0;
+    let bytesCounter = 0;
+
+    async function initGpuBackend() {
+      if (gpuBackend !== "none") return true;
+      if (navigator.gpu) {
+        try {
+          const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+          if (adapter) {
+            const device = await adapter.requestDevice();
+            const format = navigator.gpu.getPreferredCanvasFormat();
+            webgpuRenderer = new WebGpuRenderer(glCanvas, device, format);
+            glesOffscreenCanvas = document.createElement("canvas");
+            glesOffscreenCanvas.width = W;
+            glesOffscreenCanvas.height = H;
+            const gl2 = glesOffscreenCanvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: true });
+            if (gl2) {
+              glesExecutor = new GlesCommandExecutor(gl2, (w, h, seq) => {
+                glesActiveUntil = performance.now() + 700;
+                webgpuRenderer.presentExternalCanvas(glesOffscreenCanvas);
+                sendGlesAck(seq);
+                fpsCounter++;
+              });
+            }
+            device.lost.then(() => {
+              gpuBackend = "none";
+              setGpuBadge("WebGPU 上下文重建中…");
+              initGpuBackend().then(() => requestFullResync());
+            });
+            gpuBackend = "webgpu";
+            setGpuBadge("WebGPU 优先");
+            return true;
+          }
+        } catch (e) {
+          console.warn("WebGPU init failed, falling back to WebGL2:", e);
+        }
+      }
+
+      const gl = glCanvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: false });
+      if (!gl) {
+        setGpuBadge("浏览器不支持 WebGPU/WebGL2");
+        return false;
+      }
+      webglLayerComp = new WebGlLayerCompositor(gl);
+      glesExecutor = new GlesCommandExecutor(gl, (w, h, seq) => {
+        glesActiveUntil = performance.now() + 700;
+        if (W !== w || H !== h) { W = w; H = h; updateLayout(); }
+        sendGlesAck(seq);
+        fpsCounter++;
+      });
+      glCanvas.addEventListener("webglcontextlost", (e) => {
+        e.preventDefault();
+        setGpuBadge("WebGL2 上下文丢失…");
+      });
+      glCanvas.addEventListener("webglcontextrestored", () => {
+        gpuBackend = "none";
+        initGpuBackend().then(() => requestFullResync());
+      });
+      gpuBackend = "webgl2";
+      setGpuBadge("WebGL2 模式");
+      return true;
+    }
+
+    function sendGlesAck(seq) {
+      if (!glesDc || glesDc.readyState !== "open") return;
+      const buf = new ArrayBuffer(16);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 3); // kDcTypeFrameAck
+      dv.setUint32(8, 0, true);
+      dv.setUint32(12, seq, true);
+      try { glesDc.send(buf); } catch (e) {}
+    }
+
+    function requestFullResync() {
+      if (layerDc && layerDc.readyState === "open") {
+        try { layerDc.send("resync"); } catch (e) {}
+      }
+      if (glesDc && glesDc.readyState === "open") {
+        const buf = new ArrayBuffer(8);
+        new DataView(buf).setUint8(0, 4); // kDcTypeResyncReq
+        try { glesDc.send(buf); } catch (e) {}
+      }
+    }
+
+    setInterval(() => {
+      if (gpuBackend === "none") return;
+      const kb = (bytesCounter / 1024).toFixed(0);
+      const isGles = performance.now() < glesActiveUntil;
+      const prefix = gpuBackend === "webgpu" ? "WebGPU" : "WebGL2";
+      setGpuBadge(`${prefix} · ${isGles ? "GLES卸载" : "UI图层"} · ${fpsCounter}fps · ${kb}KB/s`);
+      fpsCounter = 0;
+      bytesCounter = 0;
+    }, 1000);
+
+    initGpuBackend();
+
     // ---------------------------------------------------------------------
     // Frontend-only screen rotation & responsive stage layout
     // ---------------------------------------------------------------------
     function updateLayout() {
-      const vw = video.videoWidth || W;
-      const vh = video.videoHeight || H;
+      const vw = W;
+      const vh = H;
       const swapped = rotation === 90 || rotation === 270;
       const effW = swapped ? vh : vw;
       const effH = swapped ? vw : vh;
@@ -359,13 +1239,13 @@
       videoWrap.style.height = `${dispH}px`;
 
       if (swapped) {
-        video.style.width = `${dispH}px`;
-        video.style.height = `${dispW}px`;
+        glCanvas.style.width = `${dispH}px`;
+        glCanvas.style.height = `${dispW}px`;
       } else {
-        video.style.width = `${dispW}px`;
-        video.style.height = `${dispH}px`;
+        glCanvas.style.width = `${dispW}px`;
+        glCanvas.style.height = `${dispH}px`;
       }
-      video.style.transform = rotation ? `rotate(${rotation}deg)` : "";
+      glCanvas.style.transform = rotation ? `rotate(${rotation}deg)` : "";
       btnRotate.textContent = `旋转 ${rotation}°`;
     }
 
@@ -438,6 +1318,8 @@
     }
 
     function cleanupPeer() {
+      if (layerDc) { try { layerDc.close(); } catch (e) {} layerDc = null; }
+      if (glesDc) { try { glesDc.close(); } catch (e) {} glesDc = null; }
       if (dc) {
         try { dc.close(); } catch (e) {}
         dc = null;
@@ -465,6 +1347,7 @@
     async function connect() {
       const session = ++currentSession;
       cleanupPeer();
+      await initGpuBackend();
       await syncSpecFromHealthz();
       if (!turnPassword) {
         setAuthVisible(true);
@@ -508,6 +1391,82 @@
           applyVolume();
           video.play().catch(() => {});
         });
+      };
+
+      // Pure WebGPU/WebGL2 DataChannels: "layers" (System UI) & "gles" (all_apps GLES 2.0/3.0)
+      const ldc = peer.createDataChannel("layers", { ordered: true });
+      ldc.binaryType = "arraybuffer";
+      layerDc = ldc;
+      let layerChunks = [];
+      let layerTotal = 0;
+      let layerSeq = -1;
+      ldc.onmessage = (ev) => {
+        if (session !== currentSession || !(ev.data instanceof ArrayBuffer)) return;
+        const arr = new Uint8Array(ev.data);
+        if (arr.length < 8) return;
+        bytesCounter += arr.length;
+        const dv = new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+        const flags = dv.getUint8(1);
+        const fseq = dv.getUint32(4, true);
+        const body = arr.subarray(8);
+        if (flags & 1) { layerChunks = []; layerTotal = 0; layerSeq = fseq; }
+        if (fseq !== layerSeq) return;
+        layerChunks.push(body);
+        layerTotal += body.length;
+        if (flags & 2) {
+          const full = new Uint8Array(layerTotal);
+          let o = 0;
+          for (const c of layerChunks) { full.set(c, o); o += c.length; }
+          layerChunks = []; layerTotal = 0;
+          if (performance.now() < glesActiveUntil) return;
+          const scene = parseSceneFrame(full);
+          if (scene) {
+            if (gpuBackend === "webgpu" && webgpuRenderer) webgpuRenderer.renderScene(scene);
+            else if (webglLayerComp) webglLayerComp.renderScene(scene);
+            fpsCounter++;
+          }
+        }
+      };
+
+      const gdc = peer.createDataChannel("gles", { ordered: true });
+      gdc.binaryType = "arraybuffer";
+      glesDc = gdc;
+      let glesChunks = [];
+      let glesTotal = 0;
+      let glesSeq = -1;
+      let glesFlags = 0;
+      gdc.onopen = () => {
+        if (session !== currentSession) return;
+        if (glesExecutor) {
+          try { gdc.send(glesExecutor.probeCapsPayload()); } catch (e) {}
+        }
+      };
+      gdc.onmessage = (ev) => {
+        if (session !== currentSession || !(ev.data instanceof ArrayBuffer)) return;
+        const arr = new Uint8Array(ev.data);
+        if (arr.length < 8) return;
+        bytesCounter += arr.length;
+        const dv = new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+        const type = dv.getUint8(0);
+        const flags = dv.getUint8(1);
+        const seq = dv.getUint32(4, true);
+        if (type !== 1) return;
+        const body = arr.subarray(8);
+        if (flags & 1) { glesChunks = []; glesTotal = 0; glesSeq = seq; glesFlags = flags; }
+        if (seq !== glesSeq) return;
+        glesChunks.push(body);
+        glesTotal += body.length;
+        if (flags & 2) {
+          let full = new Uint8Array(glesTotal);
+          let o = 0;
+          for (const c of glesChunks) { full.set(c, o); o += c.length; }
+          glesChunks = []; glesTotal = 0;
+          if (glesFlags & 4) {
+            const rawLen = new DataView(full.buffer, full.byteOffset, 4).getUint32(0, true);
+            full = lz4Decompress(full.subarray(4), rawLen);
+          }
+          if (glesExecutor) glesExecutor.executeBatch(full);
+        }
       };
 
       // Reliable ordered channel: touch down/move/up must never be lost or

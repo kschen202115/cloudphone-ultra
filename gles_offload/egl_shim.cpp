@@ -1,0 +1,665 @@
+// egl_shim.cpp
+// -----------------------------------------------------------------------------
+// Drop-in vendor libEGL wrapper for Redroid 12 (64-bit & 32-bit).
+//
+// - System processes (surfaceflinger, systemui, launcher, etc.):
+//     Zero-overhead passthrough to stock SwiftShader libEGL (*_stock.so).
+// - All third-party apps / games (mode=all_apps):
+//     Pure Remote GLES -> Browser WebGL2 offload (ZERO SwiftShader execution,
+//     ZERO silent CPU fallback).
+// -----------------------------------------------------------------------------
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <dlfcn.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+
+#include "gles_state.h"
+
+#define EGL_EXPORT extern "C" __attribute__((visibility("default")))
+
+namespace {
+
+#if defined(__aarch64__) || defined(__x86_64__)
+constexpr const char* kStockEglPaths[] = {
+    "/vendor/lib64/egl/libEGL_swiftshader_stock.so",
+    "/vendor/lib64/egl/libEGL_emulation_stock.so",
+    "/vendor/lib64/egl/libEGL_angle_stock.so",
+};
+#else
+constexpr const char* kStockEglPaths[] = {
+    "/vendor/lib/egl/libEGL_swiftshader_stock.so",
+    "/vendor/lib/egl/libEGL_emulation_stock.so",
+    "/vendor/lib/egl/libEGL_angle_stock.so",
+};
+#endif
+
+void* loadStockEgl() {
+    static void* handle = []() -> void* {
+        if (const char* env = ::getenv("CLOUDPHONE_STOCK_EGL")) {
+            if (*env) {
+                if (void* h = ::dlopen(env, RTLD_NOW | RTLD_LOCAL)) return h;
+            }
+        }
+        for (const char* p : kStockEglPaths) {
+            if (void* h = ::dlopen(p, RTLD_NOW | RTLD_LOCAL)) return h;
+        }
+        return nullptr;
+    }();
+    return handle;
+}
+
+template <typename Fn>
+Fn resolveStock(const char* sym) {
+    void* h = loadStockEgl();
+    return h ? reinterpret_cast<Fn>(::dlsym(h, sym)) : nullptr;
+}
+
+// Query ANativeWindow dimensions without adding DT_NEEDED on libandroid.so
+void queryNativeWindowSize(EGLNativeWindowType win, uint32_t& w, uint32_t& h) {
+    w = 720;
+    h = 1280;
+    if (!win) return;
+    using GetDimFn = int32_t (*)(void*);
+    static auto fn_w = reinterpret_cast<GetDimFn>(::dlsym(RTLD_DEFAULT, "ANativeWindow_getWidth"));
+    static auto fn_h = reinterpret_cast<GetDimFn>(::dlsym(RTLD_DEFAULT, "ANativeWindow_getHeight"));
+    if (fn_w && fn_h) {
+        int32_t nw = fn_w(reinterpret_cast<void*>(win));
+        int32_t nh = fn_h(reinterpret_cast<void*>(win));
+        if (nw > 0 && nh > 0 && nw <= 8192 && nh <= 8192) {
+            w = static_cast<uint32_t>(nw);
+            h = static_cast<uint32_t>(nh);
+        }
+    }
+}
+
+struct VirtualSurface {
+    uint32_t id = 0;
+    bool is_pbuffer = false;
+    EGLNativeWindowType win = nullptr;
+    uint32_t width = 720;
+    uint32_t height = 1280;
+    int swap_interval = 1;
+    std::chrono::steady_clock::time_point last_swap{};
+};
+
+struct VirtualEgl {
+    std::mutex mu;
+    bool initialized = false;
+    std::atomic<uint32_t> next_surface_id{1};
+    std::unordered_map<EGLSurface, std::unique_ptr<VirtualSurface>> surfaces;
+    std::unordered_map<EGLContext, std::unique_ptr<gles::ContextState>> contexts;
+    EGLDisplay fake_display = reinterpret_cast<EGLDisplay>(0x1001);
+    EGLConfig fake_config = reinterpret_cast<EGLConfig>(0x2001);
+};
+
+VirtualEgl& vegl() {
+    static VirtualEgl inst;
+    return inst;
+}
+
+thread_local EGLint tls_egl_error = EGL_SUCCESS;
+thread_local EGLSurface tls_draw_surface = EGL_NO_SURFACE;
+thread_local EGLSurface tls_read_surface = EGL_NO_SURFACE;
+thread_local EGLContext tls_egl_ctx = EGL_NO_CONTEXT;
+thread_local EGLenum tls_bound_api = EGL_OPENGL_ES_API;
+
+}  // namespace
+
+EGL_EXPORT EGLint eglGetError(void) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLint (*)(void)>("eglGetError");
+        return fn ? fn() : EGL_SUCCESS;
+    }
+    EGLint e = tls_egl_error;
+    tls_egl_error = EGL_SUCCESS;
+    return e;
+}
+
+EGL_EXPORT EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLDisplay (*)(EGLNativeDisplayType)>("eglGetDisplay");
+        return fn ? fn(display_id) : EGL_NO_DISPLAY;
+    }
+    return vegl().fake_display;
+}
+
+EGL_EXPORT EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_display,
+                                            const EGLAttrib* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLDisplay (*)(EGLenum, void*, const EGLAttrib*)>(
+            "eglGetPlatformDisplay");
+        return fn ? fn(platform, native_display, attrib_list) : EGL_NO_DISPLAY;
+    }
+    (void)platform;
+    (void)native_display;
+    (void)attrib_list;
+    return vegl().fake_display;
+}
+
+EGL_EXPORT EGLBoolean eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLint*, EGLint*)>("eglInitialize");
+        return fn ? fn(dpy, major, minor) : EGL_FALSE;
+    }
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    vegl().initialized = true;
+    if (!gles::getTransport().connectIfNeeded(gles::currentProcessName())) {
+        gles::logDiag("eglInitialize: cannot connect to %s (no SwiftShader fallback)",
+                      gles::kDefaultGlesSockPath);
+    }
+    if (major) *major = 1;
+    if (minor) *minor = 5;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglTerminate(EGLDisplay dpy) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay)>("eglTerminate");
+        return fn ? fn(dpy) : EGL_FALSE;
+    }
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    vegl().initialized = false;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT const char* eglQueryString(EGLDisplay dpy, EGLint name) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<const char* (*)(EGLDisplay, EGLint)>("eglQueryString");
+        return fn ? fn(dpy, name) : "";
+    }
+    switch (name) {
+        case EGL_VENDOR: return "CloudPhone WebGL2 Offload";
+        case EGL_VERSION: return "1.5 CloudPhone-WebGL2";
+        case EGL_CLIENT_APIS: return "OpenGL_ES";
+        case EGL_EXTENSIONS:
+            return "EGL_KHR_create_context EGL_KHR_surfaceless_context "
+                   "EGL_KHR_fence_sync EGL_KHR_wait_sync EGL_ANDROID_presentation_time";
+        default: return "";
+    }
+}
+
+EGL_EXPORT EGLBoolean eglGetConfigs(EGLDisplay dpy, EGLConfig* configs, EGLint config_size,
+                                    EGLint* num_config) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLConfig*, EGLint, EGLint*)>(
+            "eglGetConfigs");
+        return fn ? fn(dpy, configs, config_size, num_config) : EGL_FALSE;
+    }
+    if (configs && config_size >= 1) configs[0] = vegl().fake_config;
+    if (num_config) *num_config = 1;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint* attrib_list, EGLConfig* configs,
+                                      EGLint config_size, EGLint* num_config) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, const EGLint*, EGLConfig*, EGLint,
+                                                     EGLint*)>("eglChooseConfig");
+        return fn ? fn(dpy, attrib_list, configs, config_size, num_config) : EGL_FALSE;
+    }
+    (void)attrib_list;
+    if (configs && config_size >= 1) configs[0] = vegl().fake_config;
+    if (num_config) *num_config = 1;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint attribute,
+                                         EGLint* value) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLConfig, EGLint, EGLint*)>(
+            "eglGetConfigAttrib");
+        return fn ? fn(dpy, config, attribute, value) : EGL_FALSE;
+    }
+    if (!value) return EGL_FALSE;
+    switch (attribute) {
+        case EGL_BUFFER_SIZE: *value = 32; break;
+        case EGL_RED_SIZE: *value = 8; break;
+        case EGL_GREEN_SIZE: *value = 8; break;
+        case EGL_BLUE_SIZE: *value = 8; break;
+        case EGL_ALPHA_SIZE: *value = 8; break;
+        case EGL_DEPTH_SIZE: *value = 24; break;
+        case EGL_STENCIL_SIZE: *value = 8; break;
+        case EGL_CONFIG_CAVEAT: *value = EGL_NONE; break;
+        case EGL_CONFIG_ID: *value = 1; break;
+        case EGL_MAX_PBUFFER_HEIGHT: *value = 4096; break;
+        case EGL_MAX_PBUFFER_WIDTH: *value = 4096; break;
+        case EGL_MAX_PBUFFER_PIXELS: *value = 4096 * 4096; break;
+        case EGL_NATIVE_RENDERABLE: *value = EGL_TRUE; break;
+        case EGL_NATIVE_VISUAL_ID: *value = 1; break;  // HAL_PIXEL_FORMAT_RGBA_8888
+        case EGL_NATIVE_VISUAL_TYPE: *value = EGL_NONE; break;
+        case EGL_SAMPLES: *value = 0; break;
+        case EGL_SAMPLE_BUFFERS: *value = 0; break;
+        case EGL_SURFACE_TYPE: *value = EGL_WINDOW_BIT | EGL_PBUFFER_BIT; break;
+        case EGL_TRANSPARENT_TYPE: *value = EGL_NONE; break;
+        case EGL_RENDERABLE_TYPE: *value = EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT; break;
+        case EGL_CONFORMANT: *value = EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT; break;
+        case EGL_MIN_SWAP_INTERVAL: *value = 0; break;
+        case EGL_MAX_SWAP_INTERVAL: *value = 4; break;
+        case EGL_COLOR_BUFFER_TYPE: *value = EGL_RGB_BUFFER; break;
+        case EGL_LUMINANCE_SIZE: *value = 0; break;
+        case EGL_ALPHA_MASK_SIZE: *value = 0; break;
+        case EGL_BIND_TO_TEXTURE_RGB: *value = EGL_TRUE; break;
+        case EGL_BIND_TO_TEXTURE_RGBA: *value = EGL_TRUE; break;
+        default: *value = 0; break;
+    }
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
+                                             EGLNativeWindowType win, const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLConfig, EGLNativeWindowType,
+                                                     const EGLint*)>("eglCreateWindowSurface");
+        return fn ? fn(dpy, config, win, attrib_list) : EGL_NO_SURFACE;
+    }
+    (void)attrib_list;
+    auto surf = std::make_unique<VirtualSurface>();
+    surf->id = vegl().next_surface_id.fetch_add(1, std::memory_order_relaxed);
+    surf->is_pbuffer = false;
+    surf->win = win;
+    queryNativeWindowSize(win, surf->width, surf->height);
+    EGLSurface handle = reinterpret_cast<EGLSurface>(surf.get());
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    vegl().surfaces[handle] = std::move(surf);
+    return handle;
+}
+
+EGL_EXPORT EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
+                                              const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLDisplay, EGLConfig, const EGLint*)>(
+            "eglCreatePbufferSurface");
+        return fn ? fn(dpy, config, attrib_list) : EGL_NO_SURFACE;
+    }
+    auto surf = std::make_unique<VirtualSurface>();
+    surf->id = vegl().next_surface_id.fetch_add(1, std::memory_order_relaxed);
+    surf->is_pbuffer = true;
+    surf->width = 64;
+    surf->height = 64;
+    if (attrib_list) {
+        for (int i = 0; attrib_list[i] != EGL_NONE; i += 2) {
+            if (attrib_list[i] == EGL_WIDTH && attrib_list[i + 1] > 0)
+                surf->width = static_cast<uint32_t>(attrib_list[i + 1]);
+            else if (attrib_list[i] == EGL_HEIGHT && attrib_list[i + 1] > 0)
+                surf->height = static_cast<uint32_t>(attrib_list[i + 1]);
+        }
+    }
+    EGLSurface handle = reinterpret_cast<EGLSurface>(surf.get());
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    vegl().surfaces[handle] = std::move(surf);
+    return handle;
+}
+
+EGL_EXPORT EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglDestroySurface");
+        return fn ? fn(dpy, surface) : EGL_FALSE;
+    }
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    vegl().surfaces.erase(surface);
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute,
+                                      EGLint* value) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint*)>(
+            "eglQuerySurface");
+        return fn ? fn(dpy, surface, attribute, value) : EGL_FALSE;
+    }
+    if (!value) return EGL_FALSE;
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    auto it = vegl().surfaces.find(surface);
+    if (it == vegl().surfaces.end()) return EGL_FALSE;
+    auto* s = it->second.get();
+    if (!s->is_pbuffer && s->win) queryNativeWindowSize(s->win, s->width, s->height);
+    switch (attribute) {
+        case EGL_WIDTH: *value = static_cast<EGLint>(s->width); break;
+        case EGL_HEIGHT: *value = static_cast<EGLint>(s->height); break;
+        case EGL_CONFIG_ID: *value = 1; break;
+        case EGL_RENDER_BUFFER: *value = EGL_BACK_BUFFER; break;
+        case EGL_SWAP_BEHAVIOR: *value = EGL_BUFFER_DESTROYED; break;
+        default: *value = 0; break;
+    }
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglBindAPI(EGLenum api) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLenum)>("eglBindAPI");
+        return fn ? fn(api) : EGL_FALSE;
+    }
+    tls_bound_api = api;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLenum eglQueryAPI(void) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLenum (*)(void)>("eglQueryAPI");
+        return fn ? fn() : EGL_OPENGL_ES_API;
+    }
+    return tls_bound_api;
+}
+
+EGL_EXPORT EGLBoolean eglWaitClient(void) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(void)>("eglWaitClient");
+        return fn ? fn() : EGL_TRUE;
+    }
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglWaitGL(void) { return eglWaitClient(); }
+EGL_EXPORT EGLBoolean eglWaitNative(EGLint engine) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLint)>("eglWaitNative");
+        return fn ? fn(engine) : EGL_TRUE;
+    }
+    (void)engine;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglReleaseThread(void) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(void)>("eglReleaseThread");
+        return fn ? fn() : EGL_TRUE;
+    }
+    gles::setCurrentContext(nullptr);
+    tls_egl_ctx = EGL_NO_CONTEXT;
+    tls_draw_surface = EGL_NO_SURFACE;
+    tls_read_surface = EGL_NO_SURFACE;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surface, EGLint attribute,
+                                       EGLint value) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint)>(
+            "eglSurfaceAttrib");
+        return fn ? fn(dpy, surface, attribute, value) : EGL_FALSE;
+    }
+    (void)dpy; (void)surface; (void)attribute; (void)value;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLint)>("eglSwapInterval");
+        return fn ? fn(dpy, interval) : EGL_FALSE;
+    }
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    auto it = vegl().surfaces.find(tls_draw_surface);
+    if (it != vegl().surfaces.end()) it->second->swap_interval = interval;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share_context,
+                                       const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLContext (*)(EGLDisplay, EGLConfig, EGLContext,
+                                                     const EGLint*)>("eglCreateContext");
+        return fn ? fn(dpy, config, share_context, attrib_list) : EGL_NO_CONTEXT;
+    }
+    int version = 2;
+    if (attrib_list) {
+        for (int i = 0; attrib_list[i] != EGL_NONE; i += 2) {
+            if (attrib_list[i] == EGL_CONTEXT_CLIENT_VERSION) version = attrib_list[i + 1];
+        }
+    }
+    auto ctx = std::make_unique<gles::ContextState>();
+    ctx->id = gles::allocContextId();
+    ctx->client_version = version;
+
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    if (share_context != EGL_NO_CONTEXT) {
+        auto sit = vegl().contexts.find(share_context);
+        if (sit != vegl().contexts.end()) ctx->share = sit->second->share;
+    }
+    if (!ctx->share) ctx->share = std::make_shared<gles::ShareGroup>();
+
+    gles::CmdWriter cw(ctx->cmd_buf);
+    cw.op(gles::OP_CREATE_CONTEXT);
+    cw.u32(ctx->id);
+    cw.u32(static_cast<uint32_t>(version));
+
+    EGLContext handle = reinterpret_cast<EGLContext>(ctx.get());
+    vegl().contexts[handle] = std::move(ctx);
+    return handle;
+}
+
+EGL_EXPORT EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext context) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLContext)>("eglDestroyContext");
+        return fn ? fn(dpy, context) : EGL_FALSE;
+    }
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    auto it = vegl().contexts.find(context);
+    if (it != vegl().contexts.end()) {
+        auto* c = it->second.get();
+        if (gles::getCurrentContext() == c) gles::setCurrentContext(nullptr);
+        gles::CmdWriter cw(c->cmd_buf);
+        cw.op(gles::OP_DESTROY_CONTEXT);
+        cw.u32(c->id);
+        gles::getTransport().sendCommandBatch(c->id, c->frame_seq, false, c->cmd_buf);
+        vegl().contexts.erase(it);
+    }
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read,
+                                     EGLContext context) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface,
+                                                     EGLContext)>("eglMakeCurrent");
+        return fn ? fn(dpy, draw, read, context) : EGL_FALSE;
+    }
+    if (context == EGL_NO_CONTEXT) {
+        gles::setCurrentContext(nullptr);
+        tls_egl_ctx = EGL_NO_CONTEXT;
+        tls_draw_surface = EGL_NO_SURFACE;
+        tls_read_surface = EGL_NO_SURFACE;
+        return EGL_TRUE;
+    }
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    auto cit = vegl().contexts.find(context);
+    if (cit == vegl().contexts.end()) {
+        tls_egl_error = EGL_BAD_CONTEXT;
+        return EGL_FALSE;
+    }
+    gles::ContextState* ctx = cit->second.get();
+    uint32_t w = ctx->surface_w, h = ctx->surface_h;
+    auto sit = vegl().surfaces.find(draw);
+    if (sit != vegl().surfaces.end()) {
+        if (!sit->second->is_pbuffer && sit->second->win) {
+            queryNativeWindowSize(sit->second->win, sit->second->width, sit->second->height);
+        }
+        w = sit->second->width;
+        h = sit->second->height;
+        ctx->draw_surface_id = sit->second->id;
+    }
+    ctx->surface_w = w;
+    ctx->surface_h = h;
+    ctx->viewport[2] = static_cast<int32_t>(w);
+    ctx->viewport[3] = static_cast<int32_t>(h);
+    ctx->scissor[2] = static_cast<int32_t>(w);
+    ctx->scissor[3] = static_cast<int32_t>(h);
+
+    gles::CmdWriter cw(ctx->cmd_buf);
+    cw.op(gles::OP_MAKE_CURRENT);
+    cw.u32(ctx->id);
+    cw.u32(w);
+    cw.u32(h);
+
+    gles::setCurrentContext(ctx);
+    tls_egl_ctx = context;
+    tls_draw_surface = draw;
+    tls_read_surface = read;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLContext eglGetCurrentContext(void) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLContext (*)(void)>("eglGetCurrentContext");
+        return fn ? fn() : EGL_NO_CONTEXT;
+    }
+    return tls_egl_ctx;
+}
+
+EGL_EXPORT EGLSurface eglGetCurrentSurface(EGLint readdraw) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSurface (*)(EGLint)>("eglGetCurrentSurface");
+        return fn ? fn(readdraw) : EGL_NO_SURFACE;
+    }
+    return (readdraw == EGL_READ) ? tls_read_surface : tls_draw_surface;
+}
+
+EGL_EXPORT EGLDisplay eglGetCurrentDisplay(void) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLDisplay (*)(void)>("eglGetCurrentDisplay");
+        return fn ? fn() : EGL_NO_DISPLAY;
+    }
+    return tls_egl_ctx != EGL_NO_CONTEXT ? vegl().fake_display : EGL_NO_DISPLAY;
+}
+
+EGL_EXPORT EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext context, EGLint attribute,
+                                      EGLint* value) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLContext, EGLint, EGLint*)>(
+            "eglQueryContext");
+        return fn ? fn(dpy, context, attribute, value) : EGL_FALSE;
+    }
+    if (!value) return EGL_FALSE;
+    std::lock_guard<std::mutex> lk(vegl().mu);
+    auto it = vegl().contexts.find(context);
+    if (it == vegl().contexts.end()) return EGL_FALSE;
+    switch (attribute) {
+        case EGL_CONFIG_ID: *value = 1; break;
+        case EGL_CONTEXT_CLIENT_TYPE: *value = EGL_OPENGL_ES_API; break;
+        case EGL_CONTEXT_CLIENT_VERSION: *value = it->second->client_version; break;
+        case EGL_RENDER_BUFFER: *value = EGL_BACK_BUFFER; break;
+        default: *value = 0; break;
+    }
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglSwapBuffers");
+        return fn ? fn(dpy, surface) : EGL_FALSE;
+    }
+    gles::ContextState* ctx = gles::getCurrentContext();
+    if (!ctx) return EGL_FALSE;
+
+    uint32_t w = ctx->surface_w;
+    uint32_t h = ctx->surface_h;
+    int swap_interval = 1;
+    std::chrono::steady_clock::time_point prev_swap{};
+    {
+        std::lock_guard<std::mutex> lk(vegl().mu);
+        auto it = vegl().surfaces.find(surface);
+        if (it != vegl().surfaces.end()) {
+            auto* s = it->second.get();
+            if (!s->is_pbuffer && s->win) queryNativeWindowSize(s->win, s->width, s->height);
+            w = s->width;
+            h = s->height;
+            swap_interval = s->swap_interval;
+            prev_swap = s->last_swap;
+            s->last_swap = std::chrono::steady_clock::now();
+        }
+    }
+
+    auto& transport = gles::getTransport();
+    if (!transport.isConnected()) {
+        transport.connectIfNeeded(gles::currentProcessName());
+    }
+    ctx->flushSwap(transport, w, h);
+
+    // Pace to ~60Hz when swap_interval >= 1 so unthrottled games don't spin CPU at 1000fps
+    if (swap_interval >= 1 && prev_swap.time_since_epoch().count() > 0) {
+        auto target = prev_swap + std::chrono::microseconds(16667 * swap_interval);
+        auto now = std::chrono::steady_clock::now();
+        if (now < target) {
+            std::this_thread::sleep_until(target);
+        }
+    }
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surface,
+                                                  EGLint* rects, EGLint n_rects) {
+    (void)rects; (void)n_rects;
+    return eglSwapBuffers(dpy, surface);
+}
+
+EGL_EXPORT EGLBoolean eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surface,
+                                                 EGLnsecsANDROID time) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLnsecsANDROID)>(
+            "eglPresentationTimeANDROID");
+        return fn ? fn(dpy, surface, time) : EGL_TRUE;
+    }
+    (void)dpy; (void)surface; (void)time;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint* attrib_list) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLSyncKHR (*)(EGLDisplay, EGLenum, const EGLint*)>(
+            "eglCreateSyncKHR");
+        return fn ? fn(dpy, type, attrib_list) : EGL_NO_SYNC_KHR;
+    }
+    (void)dpy; (void)type; (void)attrib_list;
+    return reinterpret_cast<EGLSyncKHR>(0x3001);
+}
+
+EGL_EXPORT EGLBoolean eglDestroySyncKHR(EGLDisplay dpy, EGLSyncKHR sync) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLBoolean (*)(EGLDisplay, EGLSyncKHR)>("eglDestroySyncKHR");
+        return fn ? fn(dpy, sync) : EGL_TRUE;
+    }
+    (void)dpy; (void)sync;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags,
+                                       EGLTimeKHR timeout) {
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<EGLint (*)(EGLDisplay, EGLSyncKHR, EGLint, EGLTimeKHR)>(
+            "eglClientWaitSyncKHR");
+        return fn ? fn(dpy, sync, flags, timeout) : EGL_CONDITION_SATISFIED_KHR;
+    }
+    (void)dpy; (void)sync; (void)flags; (void)timeout;
+    return EGL_CONDITION_SATISFIED_KHR;
+}
+
+EGL_EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* procname) {
+    if (!procname) return nullptr;
+    if (!gles::isProcessOffloaded()) {
+        static auto fn = resolveStock<__eglMustCastToProperFunctionPointerType (*)(const char*)>(
+            "eglGetProcAddress");
+        return fn ? fn(procname) : nullptr;
+    }
+    if (std::strcmp(procname, "eglSwapBuffersWithDamageKHR") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglSwapBuffersWithDamageKHR);
+    if (std::strcmp(procname, "eglPresentationTimeANDROID") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglPresentationTimeANDROID);
+    if (std::strcmp(procname, "eglCreateSyncKHR") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreateSyncKHR);
+    if (std::strcmp(procname, "eglDestroySyncKHR") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglDestroySyncKHR);
+    if (std::strcmp(procname, "eglClientWaitSyncKHR") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglClientWaitSyncKHR);
+    // Look up GLES symbols from already-loaded libGLESv2 shim
+    if (void* sym = ::dlsym(RTLD_DEFAULT, procname)) {
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(sym);
+    }
+    return nullptr;
+}

@@ -59,6 +59,7 @@
 #include <vector>
 
 #include "hwc_fastpath.h"
+#include "client_render_protocol.h"
 
 #if defined(__has_include)
 #if __has_include(<sys/system_properties.h>)
@@ -86,6 +87,7 @@ constexpr uint32_t kDefaultFps = 25;
 
 constexpr const char* kShmPath = "/data/local/tmp/hwc_fb.shm";
 constexpr const char* kNotifySockPath = "/data/local/tmp/hwc_notify.sock";
+constexpr const char* kLayerShmPath = "/data/local/tmp/hwc_layers.shm";
 
 // gralloc.redroid private_handle_t layout (see vendor/redroid/gralloc/gralloc_priv.h):
 //   native_handle_t: version(0) numFds(4) numInts(8) data[0]=fd(12)
@@ -157,6 +159,13 @@ struct Layer {
     // gralloc handles (the handle itself has no width/height/stride).  Allows
     // exact rendering of SurfaceFlinger's animated sub-rectangle crops.
     mutable std::vector<CachedBufferDims> dims_cache;
+
+    // Client-layer export bookkeeping (tracks buffer updates to avoid
+    // re-uploading static layers on every frame).
+    bool export_has_state = false;
+    bool export_was_invisible = false;
+    bool buffer_dirty = true;
+    int export_w = 0, export_h = 0;
 };
 
 struct Rect {
@@ -247,6 +256,8 @@ struct Display {
     buffer_handle_t client_target = nullptr;
     int32_t client_fence = -1;
     std::vector<hwc_rect_t> client_damage;
+    bool ct_exported = false;
+    int ct_export_w = 0, ct_export_h = 0;
 
     // Client-fallback diagnostics (throttled logging + dumpsys).
     std::string fallback_reason;  // last failure, e.g. "layer 7: no buffer"
@@ -286,6 +297,23 @@ struct HwcDevice {
     uint64_t frames_transformed = 0;
     uint64_t frames_blended = 0;
     std::map<std::string, uint64_t> fallback_counts;  // failed layer plans by reason
+
+    // Client-side WebGPU/WebGL2 layer stream shared memory ring.
+    int layer_shm_fd = -1;
+    uint8_t* layer_shm_base = nullptr;
+    size_t layer_shm_size = 0;
+    cpcr::LayerShmControl* layer_ctrl = nullptr;
+    uint32_t layer_slot_size = 0;
+    uint32_t layer_slot_count = cpcr::kMaxSlots;
+    bool layer_mode_active = false;
+    bool layer_need_keyframe = true;
+    uint64_t layer_seq = 0;
+    uint64_t layer_frames = 0;
+    uint64_t layer_keyframes = 0;
+    uint64_t layer_bytes = 0;
+    uint64_t layer_overflow = 0;
+    std::vector<uint8_t> layer_pack_buf;
+    std::vector<uint8_t> layer_lz4_buf;
 };
 
 HwcDevice* toDevice(hwc2_device_t* d) {
@@ -1574,6 +1602,351 @@ int32_t hwc_set_client_target(hwc2_device_t* device, hwc2_display_t display, buf
     return HWC2_ERROR_NONE;
 }
 
+// ---------------------------------------------------------------------------
+// Client-side WebGPU/WebGL2 UI layer export (System UI / Launcher)
+// ---------------------------------------------------------------------------
+
+void CloseLayerShm(HwcDevice* dev) {
+    if (dev->layer_shm_base && dev->layer_shm_base != MAP_FAILED) {
+        ::munmap(dev->layer_shm_base, dev->layer_shm_size);
+    }
+    dev->layer_shm_base = nullptr;
+    dev->layer_ctrl = nullptr;
+    dev->layer_shm_size = 0;
+    if (dev->layer_shm_fd >= 0) {
+        ::close(dev->layer_shm_fd);
+        dev->layer_shm_fd = -1;
+    }
+}
+
+bool OpenLayerShm(HwcDevice* dev, uint32_t w, uint32_t h) {
+    const char* env_path = std::getenv("CLOUDPHONE_LAYER_SHM");
+    const char* path = (env_path && *env_path) ? env_path : kLayerShmPath;
+    const uint32_t slot_sz = cpcr::layerSlotSize(w, h);
+    const uint64_t total_sz = cpcr::layerShmSize(w, h, cpcr::kMaxSlots);
+
+    int fd = ::open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        LOGW("OpenLayerShm(%s) failed: %s", path, std::strerror(errno));
+        return false;
+    }
+    ::fchmod(fd, 0666);
+    if (::ftruncate(fd, static_cast<off_t>(total_sz)) != 0) {
+        LOGW("OpenLayerShm ftruncate(%llu) failed: %s",
+             static_cast<unsigned long long>(total_sz), std::strerror(errno));
+        ::close(fd);
+        return false;
+    }
+    void* base = ::mmap(nullptr, static_cast<size_t>(total_sz), PROT_READ | PROT_WRITE,
+                        MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) {
+        LOGW("OpenLayerShm mmap failed: %s", std::strerror(errno));
+        ::close(fd);
+        return false;
+    }
+    std::memset(base, 0, cpcr::kCtrlBytes);
+    auto* ctrl = reinterpret_cast<cpcr::LayerShmControl*>(base);
+    ctrl->version.store(cpcr::kLayShmVersion, std::memory_order_relaxed);
+    ctrl->width.store(w, std::memory_order_relaxed);
+    ctrl->height.store(h, std::memory_order_relaxed);
+    ctrl->slot_size.store(slot_sz, std::memory_order_relaxed);
+    ctrl->slot_count.store(cpcr::kMaxSlots, std::memory_order_relaxed);
+    ctrl->compose_mode.store(1, std::memory_order_relaxed);
+    ctrl->resync_request.store(1, std::memory_order_relaxed);
+    ctrl->magic.store(cpcr::kLayShmMagic, std::memory_order_release);
+
+    dev->layer_shm_fd = fd;
+    dev->layer_shm_base = static_cast<uint8_t*>(base);
+    dev->layer_shm_size = static_cast<size_t>(total_sz);
+    dev->layer_ctrl = ctrl;
+    dev->layer_slot_size = slot_sz;
+    dev->layer_slot_count = cpcr::kMaxSlots;
+    dev->layer_need_keyframe = true;
+    LOGI("LayerShm ready: %s (%ux%u, %u slots x %u KB)", path, w, h, cpcr::kMaxSlots,
+         slot_sz / 1024u);
+    return true;
+}
+
+struct SlotWriter {
+    uint8_t* base = nullptr;
+    size_t cap = 0;
+    size_t pos = 0;
+    bool overflow = false;
+
+    bool put(const void* src, size_t n) {
+        if (overflow || pos + n > cap) {
+            overflow = true;
+            return false;
+        }
+        if (n > 0) std::memcpy(base + pos, src, n);
+        pos += n;
+        return true;
+    }
+};
+
+bool writeRectPayload(HwcDevice* dev, SlotWriter& wr, const uint8_t* rgba, int stride_px,
+                      int rx, int ry, int rw, int rh) {
+    if (rw <= 0 || rh <= 0) return true;
+    const size_t raw_bytes = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u;
+    if (dev->layer_pack_buf.size() < raw_bytes) dev->layer_pack_buf.resize(raw_bytes);
+    const size_t row_bytes = static_cast<size_t>(rw) * 4u;
+    for (int y = 0; y < rh; ++y) {
+        const uint8_t* src_row = rgba + (static_cast<size_t>(ry + y) * stride_px + rx) * 4u;
+        std::memcpy(dev->layer_pack_buf.data() + static_cast<size_t>(y) * row_bytes, src_row,
+                    row_bytes);
+    }
+
+    const int bound = cpcr::lz4Bound(static_cast<int>(raw_bytes));
+    if (static_cast<int>(dev->layer_lz4_buf.size()) < bound) {
+        dev->layer_lz4_buf.resize(static_cast<size_t>(bound));
+    }
+    int csz = cpcr::lz4Compress(dev->layer_pack_buf.data(), static_cast<int>(raw_bytes),
+                                dev->layer_lz4_buf.data(), static_cast<int>(dev->layer_lz4_buf.size()));
+    const bool use_lz4 = (csz > 0 && static_cast<size_t>(csz) + 16 < raw_bytes);
+
+    cpcr::RectContentHeader rhdr{};
+    rhdr.x = rx;
+    rhdr.y = ry;
+    rhdr.w = static_cast<uint32_t>(rw);
+    rhdr.h = static_cast<uint32_t>(rh);
+    rhdr.raw_bytes = static_cast<uint32_t>(raw_bytes);
+    rhdr.comp_bytes = use_lz4 ? static_cast<uint32_t>(csz) : static_cast<uint32_t>(raw_bytes);
+    rhdr.codec = use_lz4 ? cpcr::kCodecLz4 : cpcr::kCodecRaw;
+    if (!wr.put(&rhdr, sizeof(rhdr))) return false;
+    return wr.put(use_lz4 ? dev->layer_lz4_buf.data() : dev->layer_pack_buf.data(),
+                  rhdr.comp_bytes);
+}
+
+void presentLayers(HwcDevice* dev, Display* d, const std::vector<Layer*>& ordered, int W, int H,
+                   bool full_frame) {
+    cpcr::LayerShmControl* ctrl = dev->layer_ctrl;
+    if (!ctrl || !dev->layer_shm_base) return;
+
+    // Always consume resync_request unconditionally (no || short-circuit double keyframe)
+    const bool resync = (ctrl->resync_request.exchange(0, std::memory_order_acq_rel) != 0);
+    const bool keyframe = dev->layer_need_keyframe || resync;
+
+    const uint64_t seq = dev->layer_seq + 1;
+    const uint32_t slot_idx = static_cast<uint32_t>((seq - 1) % dev->layer_slot_count);
+    uint8_t* slot_ptr = dev->layer_shm_base + cpcr::layerSlotOffset(slot_idx, dev->layer_slot_size);
+    auto* shdr = reinterpret_cast<cpcr::LayerSlotHeader*>(slot_ptr);
+    uint8_t* payload_ptr = slot_ptr + cpcr::kSlotHeaderBytes;
+    const size_t payload_cap = dev->layer_slot_size - cpcr::kSlotHeaderBytes;
+
+    SlotWriter wr{payload_ptr, payload_cap, 0, false};
+
+    const bool use_device_layers = d->all_device && ordered.size() <= cpcr::kMaxLayers;
+
+    cpcr::SceneHeader scene{};
+    scene.magic = cpcr::kSceneMagic;
+    scene.version = cpcr::kSceneVersion;
+    scene.flags = keyframe ? cpcr::kSceneFlagKeyframe : 0;
+    scene.width = static_cast<uint32_t>(W);
+    scene.height = static_cast<uint32_t>(H);
+    scene.layer_count = use_device_layers ? static_cast<uint32_t>(ordered.size()) : 1u;
+    wr.put(&scene, sizeof(scene));
+
+    if (use_device_layers) {
+        // Symmetrically reset ct_exported when returning to DEVICE layers
+        d->ct_exported = false;
+        d->ct_export_w = 0;
+        d->ct_export_h = 0;
+
+        for (Layer* l : ordered) {
+            const bool is_solid = (l->composition == HWC2_COMPOSITION_SOLID_COLOR);
+            const char* reason = nullptr;
+            LayerPlan p;
+            makeLayerPlan(*l, is_solid, W, H, &p, &reason);
+            cpcr::LayerEntryHeader eh{};
+            eh.layer_id = static_cast<uint32_t>(l->id);
+            eh.frame_l = p.frame_l;
+            eh.frame_t = p.frame_t;
+            eh.frame_w = p.frame_w;
+            eh.frame_h = p.frame_h;
+            eh.crop_l = p.crop_l;
+            eh.crop_t = p.crop_t;
+            eh.crop_r = p.crop_r;
+            eh.crop_b = p.crop_b;
+            eh.buf_w = static_cast<uint32_t>(p.buf_w);
+            eh.buf_h = static_cast<uint32_t>(p.buf_h);
+            eh.stride_px = static_cast<uint32_t>(p.stride_px);
+            eh.transform = p.transform;
+            eh.blend = p.blend;  // HWC2_BLEND_MODE_NONE(1) / PREMULTIPLIED(2) / COVERAGE(3)
+            eh.plane_alpha = static_cast<uint32_t>(p.pa255);
+            eh.color_rgba = static_cast<uint32_t>(p.cr) | (static_cast<uint32_t>(p.cg) << 8) |
+                            (static_cast<uint32_t>(p.cb) << 16) |
+                            (static_cast<uint32_t>(p.solid_alpha) << 24);
+
+            if (!p.valid || p.invisible) {
+                eh.flags |= cpcr::kLayerFlagInvisible;
+                l->export_was_invisible = true;
+                wr.put(&eh, sizeof(eh));
+                continue;
+            }
+            if (p.opaque) eh.flags |= cpcr::kLayerFlagOpaque;
+            if (p.solid) {
+                eh.flags |= cpcr::kLayerFlagSolid;
+                l->export_has_state = true;
+                l->export_was_invisible = false;
+                wr.put(&eh, sizeof(eh));
+                continue;
+            }
+
+            const bool need_full = keyframe || !l->export_has_state || l->export_was_invisible ||
+                                   l->export_w != p.buf_w || l->export_h != p.buf_h;
+            if (need_full) eh.flags |= cpcr::kLayerFlagFull;
+
+            // Record offset to patch content_count in-place after writing rects
+            const size_t eh_off = wr.pos;
+            wr.put(&eh, sizeof(eh));
+
+            uint32_t written = 0;
+            const bool content_changed = need_full || l->buffer_dirty || l->has_damage;
+            if (content_changed && p.buf_w > 0 && p.buf_h > 0) {
+                const size_t map_len = static_cast<size_t>(p.handle.size);
+                void* mapped = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, p.handle.fd, 0);
+                if (mapped != MAP_FAILED) {
+                    const uint8_t* rgba = static_cast<const uint8_t*>(mapped) + p.handle.offset;
+                    if (need_full || !l->has_damage || l->damage.empty()) {
+                        if (writeRectPayload(dev, wr, rgba, p.stride_px, 0, 0, p.buf_w, p.buf_h)) {
+                            written = 1;
+                        }
+                    } else {
+                        int x0 = p.buf_w, y0 = p.buf_h, x1 = 0, y1 = 0;
+                        for (const auto& r : l->damage) {
+                            if (r.right <= r.left || r.bottom <= r.top) continue;
+                            x0 = std::min(x0, std::max(0, r.left));
+                            y0 = std::min(y0, std::max(0, r.top));
+                            x1 = std::max(x1, std::min(p.buf_w, r.right));
+                            y1 = std::max(y1, std::min(p.buf_h, r.bottom));
+                        }
+                        if (x1 > x0 && y1 > y0) {
+                            if (writeRectPayload(dev, wr, rgba, p.stride_px, x0, y0, x1 - x0,
+                                                 y1 - y0)) {
+                                written = 1;
+                            }
+                        }
+                    }
+                    ::munmap(mapped, map_len);
+                }
+            }
+
+            if (!wr.overflow) {
+                eh.content_count = written;
+                std::memcpy(payload_ptr + eh_off, &eh, sizeof(eh));
+            }
+            l->export_has_state = true;
+            l->export_was_invisible = false;
+            l->export_w = p.buf_w;
+            l->export_h = p.buf_h;
+            l->buffer_dirty = false;
+            l->has_damage = false;
+            l->damage.clear();
+        }
+    } else {
+        for (Layer* l : ordered) l->export_has_state = false;
+
+        cpcr::LayerEntryHeader eh{};
+        eh.layer_id = cpcr::kSyntheticTargetLayerId;
+        eh.flags = cpcr::kLayerFlagClientTarget | cpcr::kLayerFlagOpaque;
+        eh.frame_l = 0;
+        eh.frame_t = 0;
+        eh.frame_w = W;
+        eh.frame_h = H;
+        eh.crop_l = 0;
+        eh.crop_t = 0;
+        eh.crop_r = W;
+        eh.crop_b = H;
+        eh.buf_w = static_cast<uint32_t>(W);
+        eh.buf_h = static_cast<uint32_t>(H);
+        const int stride_px = (W + 1) & ~1;
+        eh.stride_px = static_cast<uint32_t>(stride_px);
+        eh.transform = 0;
+        eh.blend = cpcr::kBlendNone;
+        eh.plane_alpha = 255;
+
+        const bool need_full = keyframe || full_frame || !d->ct_exported || d->ct_export_w != W ||
+                               d->ct_export_h != H;
+        if (need_full) eh.flags |= cpcr::kLayerFlagFull;
+
+        const size_t eh_off = wr.pos;
+        wr.put(&eh, sizeof(eh));
+
+        uint32_t written = 0;
+        HandleInfo hi;
+        if (d->client_target && getHandleInfo(d->client_target, &hi)) {
+            const uint64_t need =
+                static_cast<uint64_t>((H + 1) & ~1) * static_cast<uint64_t>(stride_px) * 4ull;
+            if (hi.offset >= 0 &&
+                static_cast<uint64_t>(hi.offset) + need <= static_cast<uint64_t>(hi.size)) {
+                void* mapped = ::mmap(nullptr, static_cast<size_t>(hi.size), PROT_READ, MAP_SHARED,
+                                      hi.fd, 0);
+                if (mapped != MAP_FAILED) {
+                    const uint8_t* rgba = static_cast<const uint8_t*>(mapped) + hi.offset;
+                    int bx = 0, by = 0, bw = W, bh = H;
+                    bool has_rect = true;
+                    if (!need_full && !d->client_damage.empty()) {
+                        int x0 = W, y0 = H, x1 = 0, y1 = 0;
+                        for (const auto& r : d->client_damage) {
+                            if (r.right <= r.left || r.bottom <= r.top) continue;
+                            x0 = std::min(x0, std::max(0, r.left));
+                            y0 = std::min(y0, std::max(0, r.top));
+                            x1 = std::max(x1, std::min(W, r.right));
+                            y1 = std::max(y1, std::min(H, r.bottom));
+                        }
+                        if (x1 > x0 && y1 > y0) {
+                            bx = x0; by = y0; bw = x1 - x0; bh = y1 - y0;
+                        } else {
+                            has_rect = false;
+                        }
+                    }
+                    if (has_rect && writeRectPayload(dev, wr, rgba, stride_px, bx, by, bw, bh)) {
+                        written = 1;
+                    }
+                    ::munmap(mapped, static_cast<size_t>(hi.size));
+                }
+            }
+        }
+        if (!wr.overflow) {
+            eh.content_count = written;
+            std::memcpy(payload_ptr + eh_off, &eh, sizeof(eh));
+        }
+        d->ct_exported = true;
+        d->ct_export_w = W;
+        d->ct_export_h = H;
+    }
+
+    if (wr.overflow) {
+        ++dev->layer_overflow;
+        ctrl->overflow_count.fetch_add(1, std::memory_order_relaxed);
+        dev->layer_need_keyframe = true;
+        LOGW("presentLayers: slot overflow (%zu > %zu), dropping frame", wr.pos, payload_cap);
+        return;
+    }
+
+    shdr->payload_bytes = static_cast<uint32_t>(wr.pos);
+    shdr->flags = scene.flags;
+    shdr->width = scene.width;
+    shdr->height = scene.height;
+    shdr->layer_count = scene.layer_count;
+    shdr->seq.store(seq, std::memory_order_release);
+
+    dev->layer_seq = seq;
+    ++dev->layer_frames;
+    if (keyframe) {
+        ++dev->layer_keyframes;
+        ctrl->keyframe_seq.store(seq, std::memory_order_relaxed);
+    }
+    dev->layer_bytes += wr.pos;
+    dev->layer_need_keyframe = false;
+
+    ctrl->last_export_layers.store(scene.layer_count, std::memory_order_relaxed);
+    ctrl->exported_bytes.store(dev->layer_bytes, std::memory_order_relaxed);
+    ctrl->write_seq.store(seq, std::memory_order_release);
+
+    dev->fastpath.Notify();
+}
+
 int32_t hwc_present_display(hwc2_device_t* device, hwc2_display_t display,
                             int32_t* outPresentFence) {
     if (outPresentFence) *outPresentFence = -1;
@@ -1616,6 +1989,22 @@ int32_t hwc_present_display(hwc2_device_t* device, hwc2_display_t display,
     const bool full_frame = d->state_changed || d->force_full_frame;
     d->state_changed = false;
     d->force_full_frame = false;
+
+    // Pure WebGPU/WebGL2 UI layer export mode (zero I420 / software composition)
+    const bool want_layers =
+        dev->layer_ctrl && dev->layer_ctrl->compose_mode.load(std::memory_order_acquire) != 0;
+    if (want_layers != dev->layer_mode_active) {
+        dev->layer_mode_active = want_layers;
+        if (want_layers) {
+            dev->layer_need_keyframe = true;
+            for (Layer* l : ordered) l->export_has_state = false;
+            d->ct_exported = false;
+        }
+    }
+    if (want_layers) {
+        presentLayers(dev, d, ordered, W, H, full_frame);
+        return HWC2_ERROR_NONE;
+    }
 
     if (d->all_device) {
         ++dev->frames_device;
@@ -1742,6 +2131,7 @@ int32_t hwc_set_layer_buffer(hwc2_device_t* device, hwc2_display_t display, hwc2
     // keep the handle even for CLIENT-requested layers because validateDisplay
     // may promote them to DEVICE when everything is CPU-composable.
     l->buffer = buffer;
+    l->buffer_dirty = true;
     return HWC2_ERROR_NONE;
 }
 
@@ -1919,6 +2309,17 @@ void hwc_dump(hwc2_device_t* device, uint32_t* outSize, char* outBuffer) {
                       dev->fastpath.valid() ? 1 : 0,
                       static_cast<unsigned long long>(dev->fastpath.seq()));
         out += line;
+        std::snprintf(line, sizeof(line),
+                      "  client_layers: mode=%s active=%d frames=%llu keyframes=%llu bytes=%llu "
+                      "overflow=%llu seq=%llu\n",
+                      dev->layer_ctrl ? "available" : "disabled",
+                      dev->layer_mode_active ? 1 : 0,
+                      static_cast<unsigned long long>(dev->layer_frames),
+                      static_cast<unsigned long long>(dev->layer_keyframes),
+                      static_cast<unsigned long long>(dev->layer_bytes),
+                      static_cast<unsigned long long>(dev->layer_overflow),
+                      static_cast<unsigned long long>(dev->layer_seq));
+        out += line;
     }
     const uint32_t len = static_cast<uint32_t>(out.size());
     if (!outBuffer) {
@@ -2036,6 +2437,7 @@ int hwc_device_close(hw_device_t* device) {
         dev->display.client_fence = -1;
         dev->display.layers.clear();
         dev->fastpath.Shutdown();
+        CloseLayerShm(dev);
     }
     if (dev->hotplug_thread.joinable()) dev->hotplug_thread.join();
     delete dev;
@@ -2081,6 +2483,9 @@ int hwc_device_open(const hw_module_t* module, const char* name, hw_device_t** d
     } else {
         LOGI("HwcFastPath ready: %ux%u, shm=%s, notify=%s", d.width, d.height, shm_path,
              sock_path);
+    }
+    if (!OpenLayerShm(dev, d.width, d.height)) {
+        LOGW("LayerShm unavailable; client UI layer stream disabled");
     }
 
     *device = &dev->base.common;

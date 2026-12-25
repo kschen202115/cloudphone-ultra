@@ -280,15 +280,62 @@ if [ -f "${SCRIPT_DIR}/cloudphone-agent.service" ]; then
     fi
 fi
 
+echo "== [5.5/7] HTTPS reverse proxy on :8080 -> 127.0.0.1:8081 (enables WebGPU over public IP) =="
+if [ -f /etc/cloudphone/agent.env ]; then
+    sed -i '/^CLOUDPHONE_LISTEN=/d; /^CLOUDPHONE_PORT=/d' /etc/cloudphone/agent.env
+    printf 'CLOUDPHONE_LISTEN=127.0.0.1\nCLOUDPHONE_PORT=8081\n' >> /etc/cloudphone/agent.env
+    systemctl restart cloudphone-agent.service || true
+fi
+TLS_CERT="/etc/cloudphone/tls.crt"
+TLS_KEY="/etc/cloudphone/tls.key"
+if [ ! -f "${TLS_CERT}" ] || [ ! -f "${TLS_KEY}" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+            -keyout "${TLS_KEY}" -out "${TLS_CERT}" \
+            -subj "/CN=${PUBLIC_IP}" \
+            -addext "subjectAltName=IP:${PUBLIC_IP},IP:127.0.0.1,DNS:localhost" >/dev/null 2>&1 || \
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+            -keyout "${TLS_KEY}" -out "${TLS_CERT}" \
+            -subj "/CN=${PUBLIC_IP}" >/dev/null 2>&1 || true
+        chmod 600 "${TLS_KEY}" 2>/dev/null || true
+        chmod 644 "${TLS_CERT}" 2>/dev/null || true
+    fi
+fi
+if [ -f "${SCRIPT_DIR}/https_proxy.py" ] && [ -f "${TLS_CERT}" ] && command -v python3 >/dev/null 2>&1; then
+    install -m 755 "${SCRIPT_DIR}/https_proxy.py" /usr/local/bin/cloudphone_https_proxy.py
+    cat >/etc/systemd/system/cloudphone-https.service <<'EOF'
+[Unit]
+Description=CloudPhone HTTPS Proxy (WebGPU Secure Context on :8080)
+After=network-online.target cloudphone-agent.service
+Wants=cloudphone-agent.service
+
+[Service]
+Type=simple
+Environment=CLOUDPHONE_HTTPS_PORT=8080
+Environment=CLOUDPHONE_BACKEND_PORT=8081
+ExecStart=/usr/bin/python3 /usr/local/bin/cloudphone_https_proxy.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now cloudphone-https.service || true
+    systemctl restart cloudphone-https.service || true
+    echo "HTTPS WebGPU proxy enabled: https://${PUBLIC_IP}:8080/"
+fi
+
 echo "== [6/7] firewall (ufw, only if active) =="
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     ufw allow 8080/tcp >/dev/null || true
+    ufw allow 8443/tcp >/dev/null || true
     ufw allow 3478/tcp >/dev/null || true
     ufw allow 3478/udp >/dev/null || true
     ufw allow 49152:49200/udp >/dev/null || true
-    echo "ufw rules added for 8080/tcp, 3478/tcp+udp, 49152:49200/udp"
+    echo "ufw rules added for 8080/tcp, 8443/tcp (HTTPS WebGPU), 3478/tcp+udp, 49152:49200/udp"
 else
-    echo "ufw not active; make sure the VPS provider forwards TCP 8080, TCP/UDP 3478, UDP 49152-49200"
+    echo "ufw not active; make sure the VPS provider forwards TCP 8080, TCP 8443 (HTTPS WebGPU), TCP/UDP 3478, UDP 49152-49200"
 fi
 
 echo "== [7/7] Android trims (adb) =="
@@ -333,4 +380,4 @@ echo "  systemctl status cloudphone-agent --no-pager"
 echo "  curl -s http://127.0.0.1:8080/healthz"
 echo "  journalctl -u cloudphone-agent -f"
 echo "  adb -s 127.0.0.1:5555 shell dumpsys SurfaceFlinger | grep -i redroid"
-echo "Open http://<VPS_PUBLIC_IP>:8080/ in a WebRTC browser."
+echo "Open https://${PUBLIC_IP}:8080/ for WebGPU (auto-falls back to WebGL2 if unsupported)."
