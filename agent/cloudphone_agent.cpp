@@ -73,6 +73,7 @@
 #include "audio_tap_protocol.h"
 #include "client_render_protocol.h"
 #include "gles_relay.h"
+#include "ws_server.h"
 
 // Small portability shims so the agent can also be compiled on macOS for local
 // signaling tests.  The production target is Linux (Debian ARM64).
@@ -605,6 +606,7 @@ struct HttpHandlers {
     std::function<std::string(const std::string& offer_sdp, const std::string& turn_pass, std::string& error)> on_offer;
     std::function<std::string()> on_status_json;
     std::function<std::string()> on_index_html;
+    std::function<bool(int fd, const std::string& ws_key, const std::string& query)> on_ws_graphics;
 };
 
 class HttpServer {
@@ -703,7 +705,7 @@ private:
         SendAll(fd, out);
     }
 
-    void HandleClient(int fd) {
+    bool HandleClient(int fd) {
         timeval tv{8, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -725,28 +727,32 @@ private:
         }
         if (header_end == std::string::npos) {
             SendResponse(fd, 400, "Bad Request", "text/plain", "bad request\n");
-            return;
+            return false;
         }
         std::string head = data.substr(0, header_end);
         size_t line_end = head.find("\r\n");
         std::string request_line = head.substr(0, line_end == std::string::npos ? head.size() : line_end);
-        std::string method, path, version;
+        std::string method, path, query, version;
         {
             size_t p1 = request_line.find(' ');
             size_t p2 = p1 == std::string::npos ? std::string::npos : request_line.find(' ', p1 + 1);
             if (p1 == std::string::npos || p2 == std::string::npos) {
                 SendResponse(fd, 400, "Bad Request", "text/plain", "bad request line\n");
-                return;
+                return false;
             }
             method = request_line.substr(0, p1);
             path = request_line.substr(p1 + 1, p2 - p1 - 1);
             version = request_line.substr(p2 + 1);
         }
         size_t qpos = path.find('?');
-        if (qpos != std::string::npos) path = path.substr(0, qpos);
+        if (qpos != std::string::npos) {
+            query = path.substr(qpos + 1);
+            path = path.substr(0, qpos);
+        }
 
         size_t content_length = 0;
         std::string turn_pass_hdr;
+        std::string ws_key_hdr;
         {
             size_t pos = line_end == std::string::npos ? head.size() : line_end + 2;
             while (pos < head.size()) {
@@ -761,13 +767,24 @@ private:
                     while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) val.pop_back();
                     if (key == "content-length") content_length = static_cast<size_t>(strtoull(val.c_str(), nullptr, 10));
                     else if (key == "x-turn-password") turn_pass_hdr = val;
+                    else if (key == "sec-websocket-key") ws_key_hdr = val;
                 }
                 pos = eol + 2;
             }
         }
+        if (method == "GET" && path == "/ws/graphics" && !ws_key_hdr.empty() && handlers_.on_ws_graphics) {
+            timeval zero_tv{0, 0};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
+            if (handlers_.on_ws_graphics(fd, ws_key_hdr, query)) {
+                return true;
+            }
+            SendResponse(fd, 401, "Unauthorized", "text/plain", "unauthorized\n");
+            return false;
+        }
         if (content_length > 2 * 1024 * 1024) {
             SendResponse(fd, 413, "Payload Too Large", "text/plain", "offer too large\n");
-            return;
+            return false;
         }
         std::string body = data.substr(header_end + 4);
         while (body.size() < content_length && std::chrono::steady_clock::now() < deadline) {
@@ -780,12 +797,12 @@ private:
 
         if (method == "OPTIONS") {
             SendResponse(fd, 204, "No Content", "text/plain", "");
-            return;
+            return false;
         }
         if (method == "GET" && path == "/healthz") {
             std::string json = handlers_.on_status_json ? handlers_.on_status_json() : "{\"status\":\"ok\"}";
             SendResponse(fd, 200, "OK", "application/json", json);
-            return;
+            return false;
         }
         if (method == "GET" && (path == "/" || path == "/index.html")) {
             std::string html = handlers_.on_index_html ? handlers_.on_index_html() : "";
@@ -794,16 +811,16 @@ private:
             } else {
                 SendResponse(fd, 200, "OK", "text/html; charset=utf-8", html);
             }
-            return;
+            return false;
         }
         if (method == "POST" && path == "/offer") {
             if (!handlers_.on_offer) {
                 SendResponse(fd, 500, "Internal Server Error", "text/plain", "no offer handler\n");
-                return;
+                return false;
             }
             if (body.find("v=0") == std::string::npos) {
                 SendResponse(fd, 400, "Bad Request", "text/plain", "body must be an SDP offer\n");
-                return;
+                return false;
             }
             std::string error;
             std::string answer;
@@ -816,7 +833,7 @@ private:
             }
             if (error == "unauthorized") {
                 SendResponse(fd, 401, "Unauthorized", "text/plain", "invalid TURN password\n");
-                return;
+                return false;
             }
             if (answer.empty()) {
                 SendResponse(fd, 500, "Internal Server Error", "text/plain",
@@ -824,9 +841,10 @@ private:
             } else {
                 SendResponse(fd, 200, "OK", "application/sdp", answer);
             }
-            return;
+            return false;
         }
         SendResponse(fd, 404, "Not Found", "text/plain", "not found\n");
+        return false;
     }
 
     void Loop() {
@@ -846,8 +864,8 @@ private:
             }
             active_clients_.fetch_add(1);
             std::thread([this, cfd]() {
-                HandleClient(cfd);
-                close(cfd);
+                bool took_fd = HandleClient(cfd);
+                if (!took_fd) close(cfd);
                 active_clients_.fetch_sub(1);
             }).detach();
         }
@@ -1083,13 +1101,67 @@ public:
         sigaction(SIGTERM, &sa, nullptr);
         g_agent_instance = this;
 
-        // 7. HTTP signaling.
+        // 7. HTTP signaling + high-speed WebSocket graphics (/ws/graphics).
+        ws_hub_.SetCallbacks(
+            [this](uint8_t ch, const uint8_t* data, size_t len) {
+                if (ch == cpws::kChTouch && len >= sizeof(TouchPacket)) {
+                    TouchPacket pkt;
+                    pkt.type = data[0];
+                    pkt.slot = data[1];
+                    pkt.x = static_cast<uint16_t>(data[2] | (static_cast<uint16_t>(data[3]) << 8));
+                    pkt.y = static_cast<uint16_t>(data[4] | (static_cast<uint16_t>(data[5]) << 8));
+                    touch_.Inject(pkt);
+                } else if (ch == cpws::kChGlesCaps) {
+                    gles_relay_.OnRawBrowserCaps(data, len);
+                } else if (ch == cpws::kChGlesAck) {
+                    gles_relay_.OnRawBrowserAck(data, len);
+                } else if (ch == cpws::kChResync) {
+                    SendCachedLayerKeyframeWs();
+                    layer_resync_requested_.store(true, std::memory_order_release);
+                    gles_relay_.RequestBootstrap();
+                    Wake();
+                }
+            },
+            [this](bool connected) {
+                if (connected) {
+                    LOGI("WebSocket /ws/graphics connected (full TCP line-rate)");
+                    gles_relay_.AttachDirectWs([this](uint8_t flags, const uint8_t* p, size_t n) -> bool {
+                        std::vector<uint8_t> buf(1 + n);
+                        buf[0] = flags;
+                        if (n > 0) std::memcpy(buf.data() + 1, p, n);
+                        return ws_hub_.SendBinary(cpws::kChGlesBatch, buf.data(), buf.size());
+                    });
+                    if (!gles_relay_.IsActive()) {
+                        SendCachedLayerKeyframeWs();
+                    }
+                    layer_resync_requested_.store(true, std::memory_order_release);
+                    Wake();
+                } else {
+                    LOGI("WebSocket /ws/graphics disconnected");
+                    gles_relay_.DetachDirectWs();
+                    touch_.ReleaseAll();
+                }
+            });
+
         HttpHandlers handlers;
         handlers.on_offer = [this](const std::string& offer, const std::string& turn_pass, std::string& err) {
             return HandleOffer(offer, turn_pass, err);
         };
         handlers.on_status_json = [this]() { return StatusJson(); };
         handlers.on_index_html = [this]() { return LoadIndexHtml(); };
+        handlers.on_ws_graphics = [this](int fd, const std::string& ws_key, const std::string& query) -> bool {
+            if (!DisabledValue(cfg_.turn_pass)) {
+                std::string pass;
+                size_t p = query.find("pass=");
+                if (p != std::string::npos) {
+                    size_t end = query.find('&', p + 5);
+                    pass = query.substr(p + 5, end == std::string::npos ? std::string::npos : end - (p + 5));
+                }
+                if (pass != cfg_.turn_pass) return false;
+            }
+            ws_hub_.HandleUpgradedSocket(fd, ws_key);
+            return true;
+        };
         if (!http_.Start(cfg_.listen_addr, cfg_.http_port, std::move(handlers))) return 1;
 
         LOGI("agent running: shm=%s sock=%s", cfg_.shm_path.c_str(), cfg_.sock_path.c_str());
@@ -1879,15 +1951,20 @@ private:
         return true;
     }
 
+    void SendCachedLayerKeyframeWs() {
+        std::vector<uint8_t> snap;
+        {
+            std::lock_guard<std::mutex> lk(kf_mu_);
+            snap = last_layer_keyframe_;
+        }
+        if (!snap.empty() && ws_hub_.IsConnected()) {
+            ws_hub_.SendBinary(cpws::kChLayerFrame, snap.data(), snap.size());
+        }
+    }
+
     void PumpLayerFrame(const std::shared_ptr<Session>& sess, uint64_t& last_layer_seq,
                         bool& sent_any_layer) {
         if (!layer_ctrl_) return;
-        std::shared_ptr<rtc::DataChannel> ldc;
-        {
-            std::lock_guard<std::mutex> lk(sess->dc_mutex);
-            ldc = sess->layer_dc;
-        }
-        if (!ldc || !ldc->isOpen() || ldc->isClosed()) return;
 
         // Keep HWC in client-layer mode (never H.264)
         layer_ctrl_->compose_mode.store(1, std::memory_order_release);
@@ -1897,8 +1974,13 @@ private:
             sent_any_layer = false;
         }
 
-        // Backpressure: wait for onBufferedAmountLow wakeup (no H.264 fallback)
-        if (ldc->bufferedAmount() > 4u * 1024u * 1024u) return;
+        const bool ws_open = ws_hub_.IsConnected();
+        std::shared_ptr<rtc::DataChannel> ldc;
+        if (!ws_open && sess && !sess->closed.load()) {
+            std::lock_guard<std::mutex> lk(sess->dc_mutex);
+            ldc = sess->layer_dc;
+            if (ldc && (!ldc->isOpen() || ldc->isClosed())) ldc.reset();
+        }
 
         const uint64_t wseq = layer_ctrl_->write_seq.load(std::memory_order_acquire);
         if (wseq == 0) return;
@@ -1921,31 +2003,44 @@ private:
 
         layer_tx_buf_.resize(plen);
         std::memcpy(layer_tx_buf_.data(), slot_ptr + cpcr::kSlotHeaderBytes, plen);
-        // Verify slot was not overwritten mid-copy
         if (shdr->seq.load(std::memory_order_acquire) != wseq) return;
 
-        size_t pos = 0;
-        const uint32_t fseq = static_cast<uint32_t>(wseq & 0xFFFFFFFFu);
-        while (pos < plen) {
-            const size_t n = std::min<size_t>(cpcr::kChunkMaxPayload, plen - pos);
-            cpcr::DcChunkHeader ch{};
-            ch.type = cpcr::kDcMsgFrameChunk;
-            ch.flags = 0;
-            if (pos == 0) ch.flags |= cpcr::kDcFlagFirst;
-            if (pos + n >= plen) ch.flags |= cpcr::kDcFlagLast;
-            ch.frame_seq = fseq;
+        cpcr::SceneHeader sh{};
+        std::memcpy(&sh, layer_tx_buf_.data(), sizeof(sh));
+        if ((sh.flags & cpcr::kSceneFlagKeyframe) && sh.layer_count > 0) {
+            std::lock_guard<std::mutex> lk(kf_mu_);
+            last_layer_keyframe_ = layer_tx_buf_;
+        }
 
-            layer_chunk_buf_.resize(sizeof(ch) + n);
-            std::memcpy(layer_chunk_buf_.data(), &ch, sizeof(ch));
-            std::memcpy(layer_chunk_buf_.data() + sizeof(ch), layer_tx_buf_.data() + pos, n);
-            try {
-                ldc->send(reinterpret_cast<const rtc::byte*>(layer_chunk_buf_.data()),
-                          layer_chunk_buf_.size());
-            } catch (const std::exception& e) {
-                LOGW("layer send exception: %s", e.what());
-                return;
+        if (ws_open) {
+            if (!ws_hub_.SendBinary(cpws::kChLayerFrame, layer_tx_buf_.data(), plen)) return;
+        } else if (ldc) {
+            if (ldc->bufferedAmount() > 4u * 1024u * 1024u) return;
+            size_t pos = 0;
+            const uint32_t fseq = static_cast<uint32_t>(wseq & 0xFFFFFFFFu);
+            while (pos < plen) {
+                const size_t n = std::min<size_t>(cpcr::kChunkMaxPayload, plen - pos);
+                cpcr::DcChunkHeader ch{};
+                ch.type = cpcr::kDcMsgFrameChunk;
+                ch.flags = 0;
+                if (pos == 0) ch.flags |= cpcr::kDcFlagFirst;
+                if (pos + n >= plen) ch.flags |= cpcr::kDcFlagLast;
+                ch.frame_seq = fseq;
+
+                layer_chunk_buf_.resize(sizeof(ch) + n);
+                std::memcpy(layer_chunk_buf_.data(), &ch, sizeof(ch));
+                std::memcpy(layer_chunk_buf_.data() + sizeof(ch), layer_tx_buf_.data() + pos, n);
+                try {
+                    ldc->send(reinterpret_cast<const rtc::byte*>(layer_chunk_buf_.data()),
+                              layer_chunk_buf_.size());
+                } catch (...) {
+                    return;
+                }
+                pos += n;
             }
-            pos += n;
+        } else {
+            last_layer_seq = wseq;
+            return;
         }
 
         last_layer_seq = wseq;
@@ -1995,13 +2090,12 @@ private:
             // Pure WebGPU/WebGL2 mode: zero x264 / zero H.264 fallback.
             const bool gles_active = gles_relay_.IsActive();
             if (prev_gles_active && !gles_active) {
-                // Returned from GLES app to System UI: request fresh HWC layer keyframe
+                SendCachedLayerKeyframeWs();
                 layer_resync_requested_.store(true, std::memory_order_release);
             }
             prev_gles_active = gles_active;
 
             auto sess = CurrentSession();
-            if (!sess || sess->closed.load()) continue;
             if (!gles_active) {
                 PumpLayerFrame(sess, last_layer_seq, sent_any_layer);
             }
@@ -2270,6 +2364,7 @@ private:
 
     void Shutdown() {
         stop_.store(true);
+        ws_hub_.CloseAll();
         gles_relay_.Stop();
         CloseLayerShm();
         if (g_agent_instance == this) g_agent_instance = nullptr;
@@ -2312,7 +2407,10 @@ private:
     Config cfg_;
     AudioConfig audio_cfg_;
     UinputTouch touch_;
+    cpws::GraphicsWsHub ws_hub_;
     gles::GlesRelay gles_relay_;
+    std::mutex kf_mu_;
+    std::vector<uint8_t> last_layer_keyframe_;
 
     int layer_shm_fd_ = -1;
     uint8_t* layer_shm_ptr_ = nullptr;

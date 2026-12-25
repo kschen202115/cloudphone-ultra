@@ -439,6 +439,7 @@ private:
 class GlesRelay {
 public:
     using SendFn = std::function<bool(const uint8_t* data, size_t len)>;
+    using DirectSendFn = std::function<bool(uint8_t flags, const uint8_t* data, size_t len)>;
     using BufferedFn = std::function<uint64_t()>;
     using LogFn = std::function<void(const std::string&)>;
 
@@ -485,6 +486,44 @@ public:
         std::lock_guard<std::mutex> lk(clients_mu_);
         for (auto& kv : clients_) ::close(kv.first);
         clients_.clear();
+    }
+
+    // Attach high-speed direct WebSocket sender (bypasses WebRTC SCTP chunking/throttling)
+    void AttachDirectWs(DirectSendFn direct_fn) {
+        {
+            std::lock_guard<std::mutex> lk(dc_mu_);
+            direct_ws_fn_ = std::move(direct_fn);
+            browser_connected_.store(true, std::memory_order_release);
+        }
+        bootstrap_pending_.store(true, std::memory_order_release);
+    }
+
+    void DetachDirectWs() {
+        std::lock_guard<std::mutex> lk(dc_mu_);
+        direct_ws_fn_ = nullptr;
+        if (!send_fn_) {
+            browser_connected_.store(false, std::memory_order_release);
+            bootstrap_pending_.store(false, std::memory_order_release);
+        }
+    }
+
+    void OnRawBrowserCaps(const uint8_t* body, size_t len) {
+        if (!body || len != sizeof(GlesBrowserCaps)) return;
+        {
+            std::lock_guard<std::mutex> lk(caps_mu_);
+            std::memcpy(&caps_, body, sizeof(GlesBrowserCaps));
+            has_caps_ = true;
+        }
+        BroadcastToApps(MSG_HELLO_CAPS, body, len);
+    }
+
+    void OnRawBrowserAck(const uint8_t* body, size_t len) {
+        if (!body || len != sizeof(GlesFrameAck)) return;
+        BroadcastToApps(MSG_FRAME_ACK, body, len);
+    }
+
+    void RequestBootstrap() {
+        bootstrap_pending_.store(true, std::memory_order_release);
     }
 
     // Attach / detach browser "gles" DataChannel sender callbacks
@@ -599,7 +638,7 @@ private:
     void SendChunkedToBrowser(const uint8_t* raw_data, size_t raw_len, uint32_t seq,
                               bool is_bootstrap) {
         std::lock_guard<std::mutex> lk(dc_mu_);
-        if (!send_fn_) return;
+        if (!direct_ws_fn_ && !send_fn_) return;
 
         // Compress with LZ4 if worthwhile
         const uint8_t* tx_ptr = raw_data;
@@ -608,7 +647,6 @@ private:
         std::vector<uint8_t> comp;
         if (raw_len >= 512) {
             comp.resize(static_cast<size_t>(lz4Bound(static_cast<int>(raw_len))) + 4);
-            // Prefix 4-byte uncompressed length for JS LZ4 decoder
             uint32_t u32_len = static_cast<uint32_t>(raw_len);
             std::memcpy(comp.data(), &u32_len, 4);
             int csz = lz4Compress(raw_data, static_cast<int>(raw_len), comp.data() + 4,
@@ -618,6 +656,17 @@ private:
                 tx_len = static_cast<size_t>(csz) + 4;
                 use_lz4 = true;
             }
+        }
+
+        // Fast path: direct binary WebSocket (full TCP/TLS line-rate, zero SCTP chunking!)
+        if (direct_ws_fn_) {
+            uint8_t flags = 0;
+            if (use_lz4) flags |= kDcFlagLz4;
+            if (is_bootstrap) flags |= kDcFlagBootstrap;
+            if (direct_ws_fn_(flags, tx_ptr, tx_len)) {
+                bytes_total_.fetch_add(tx_len + 2, std::memory_order_relaxed);
+            }
+            return;
         }
 
         // Non-blocking / bounded flow control so RunLoop() NEVER stalls reading the Unix socket
@@ -798,6 +847,7 @@ private:
 
     std::mutex dc_mu_;
     SendFn send_fn_;
+    DirectSendFn direct_ws_fn_;
     BufferedFn buffered_fn_;
     std::atomic<bool> browser_connected_{false};
     std::atomic<bool> bootstrap_pending_{false};

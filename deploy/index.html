@@ -380,6 +380,7 @@
     let dc = null;
     let layerDc = null;
     let glesDc = null;
+    let gfxWs = null;
     let currentSession = 0;
 
     function setStatus(text) { statusEl.textContent = text; }
@@ -1201,6 +1202,15 @@
     }
 
     function sendGlesAck(seq) {
+      if (gfxWs && gfxWs.readyState === WebSocket.OPEN) {
+        const buf = new ArrayBuffer(9);
+        const dv = new DataView(buf);
+        dv.setUint8(0, 5); // kChGlesAck
+        dv.setUint32(1, 0, true);
+        dv.setUint32(5, seq, true);
+        try { gfxWs.send(buf); } catch (e) {}
+        return;
+      }
       if (!glesDc || glesDc.readyState !== "open") return;
       const buf = new ArrayBuffer(16);
       const dv = new DataView(buf);
@@ -1211,6 +1221,10 @@
     }
 
     function requestFullResync() {
+      if (gfxWs && gfxWs.readyState === WebSocket.OPEN) {
+        try { gfxWs.send(new Uint8Array([6])); } catch (e) {}
+        return;
+      }
       if (layerDc && layerDc.readyState === "open") {
         try { layerDc.send("resync"); } catch (e) {}
       }
@@ -1289,6 +1303,16 @@
     //   u8 type (0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y
     // Must stay byte-for-byte identical to cloudphone_agent.cpp.
     function sendTouch(type, slot, x, y) {
+      if (gfxWs && gfxWs.readyState === WebSocket.OPEN) {
+        const buf = new ArrayBuffer(7);
+        const view = new DataView(buf);
+        view.setUint8(0, 3); // kChTouch
+        view.setUint8(1, type);
+        view.setUint8(2, slot);
+        view.setUint16(3, Math.max(0, Math.min(65535, x | 0)), true);
+        view.setUint16(5, Math.max(0, Math.min(65535, y | 0)), true);
+        try { gfxWs.send(buf); return true; } catch (e) {}
+      }
       if (!dc || dc.readyState !== "open") return false;
       const buf = new ArrayBuffer(6);
       const view = new DataView(buf);
@@ -1339,6 +1363,7 @@
     }
 
     function cleanupPeer() {
+      if (gfxWs) { try { gfxWs.close(); } catch (e) {} gfxWs = null; }
       if (layerDc) { try { layerDc.close(); } catch (e) {} layerDc = null; }
       if (glesDc) { try { glesDc.close(); } catch (e) {} glesDc = null; }
       if (dc) {
@@ -1376,6 +1401,58 @@
         return;
       }
       video.srcObject = null;
+
+      // High-speed binary WebSocket (/ws/graphics) for UI layers, GLES commands & touch
+      // (full TCP/TLS line-rate, bypasses TURN/SCTP throttling).
+      const wsProto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${wsProto}://${location.host}/ws/graphics?pass=${encodeURIComponent(turnPassword)}`);
+      ws.binaryType = "arraybuffer";
+      gfxWs = ws;
+      ws.onopen = () => {
+        if (session !== currentSession) return;
+        setAuthVisible(false);
+        setStatus("已连接（高速图形 + 触控）");
+        if (glesExecutor) {
+          const caps = new Uint8Array(glesExecutor.probeCapsPayload());
+          const msg = new Uint8Array(1 + 64);
+          msg[0] = 4; // kChGlesCaps
+          msg.set(caps.subarray(8, 72), 1);
+          try { ws.send(msg); } catch (e) {}
+        }
+      };
+      ws.onmessage = (ev) => {
+        if (session !== currentSession || !(ev.data instanceof ArrayBuffer)) return;
+        const arr = new Uint8Array(ev.data);
+        if (arr.length < 2) return;
+        bytesCounter += arr.length;
+        const ch = arr[0];
+        if (ch === 1) { // kChLayerFrame
+          if (performance.now() < glesActiveUntil) return;
+          const scene = parseSceneFrame(arr.subarray(1));
+          if (scene) {
+            if (gpuBackend === "webgpu" && webgpuRenderer) webgpuRenderer.renderScene(scene);
+            else if (webglLayerComp) webglLayerComp.renderScene(scene);
+            fpsCounter++;
+          }
+        } else if (ch === 2) { // kChGlesBatch: [ch:1B][flags:1B][payload...]
+          const flags = arr[1];
+          let payload = arr.subarray(2);
+          try {
+            if (flags & 4) {
+              const rawLen = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
+              payload = lz4Decompress(payload.subarray(4), rawLen);
+            }
+            if ((flags & 8) && glesExecutor) glesExecutor.stats.bs++;
+            if (glesExecutor) glesExecutor.executeBatch(payload);
+          } catch (e) {
+            if (glesExecutor) glesExecutor.stats.lastErr = "WS:" + (e && e.message ? e.message : e);
+          }
+        }
+      };
+      ws.onclose = () => {
+        if (session !== currentSession) return;
+        if (gfxWs === ws) gfxWs = null;
+      };
 
       const peer = new RTCPeerConnection({
         iceServers: iceServers(),

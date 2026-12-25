@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Minimal zero-dependency HTTPS reverse proxy for cloudphone_agent.
+"""Minimal zero-dependency HTTPS + WebSocket reverse proxy for cloudphone_agent.
 
-Listens on 0.0.0.0:8080 with per-connection threaded TLS handshake so slow or
-aborted browser probes never block accept(), and automatically 302-redirects
-accidental plain HTTP requests (http://<ip>:8080) to https://<ip>:8080 so
-browsers always get a Secure Context (window.isSecureContext === true) for WebGPU.
+Listens on 0.0.0.0:8080 with per-connection threaded TLS handshake:
+  - Plain HTTP requests -> 302 redirect to https://<host><path>
+  - HTTPS WebSocket upgrades (/ws/...) -> bidirectional raw TCP/TLS tunnel
+    to 127.0.0.1:8081 (full line-rate throughput for WebGPU/WebGL2 graphics!)
+  - Normal HTTPS HTTP requests -> forwarded to 127.0.0.1:8081
 """
 
-import http.client
-import http.server
 import os
+import select
 import socket
 import socketserver
 import ssl
@@ -24,54 +24,24 @@ CERT_FILE = os.environ.get("CLOUDPHONE_TLS_CERT", "/etc/cloudphone/tls.crt")
 KEY_FILE = os.environ.get("CLOUDPHONE_TLS_KEY", "/etc/cloudphone/tls.key")
 
 
-class ProxyHandler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, fmt, *args):
+def relay_bidirectional(client_sock, backend_sock):
+    """Full-duplex raw TCP <-> TLS relay (handles both HTTP and WebSocket upgrades)."""
+    client_sock.settimeout(None)
+    backend_sock.settimeout(None)
+    sockets = [client_sock, backend_sock]
+    try:
+        while True:
+            rlist, _, xlist = select.select(sockets, [], sockets, 60.0)
+            if xlist or not rlist:
+                break
+            for s in rlist:
+                data = s.recv(65536)
+                if not data:
+                    return
+                dst = backend_sock if s is client_sock else client_sock
+                dst.sendall(data)
+    except Exception:
         pass
-
-    def _forward(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        body = self.rfile.read(length) if length > 0 else None
-        fwd_headers = {}
-        for k, v in self.headers.items():
-            lk = k.lower()
-            if lk in ("host", "connection", "keep-alive", "transfer-encoding"):
-                continue
-            fwd_headers[k] = v
-        fwd_headers["Connection"] = "close"
-
-        conn = http.client.HTTPConnection(BACKEND_HOST, BACKEND_PORT, timeout=15)
-        try:
-            conn.request(self.command, self.path, body=body, headers=fwd_headers)
-            resp = conn.getresponse()
-            data = resp.read()
-            self.send_response(resp.status, resp.reason)
-            for k, v in resp.getheaders():
-                lk = k.lower()
-                if lk in ("transfer-encoding", "connection", "content-length"):
-                    continue
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            if data:
-                self.wfile.write(data)
-        except Exception as exc:
-            msg = f"proxy error: {exc}\n".encode("utf-8")
-            self.send_response(502, "Bad Gateway")
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(msg)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(msg)
-        finally:
-            conn.close()
-
-    do_GET = _forward
-    do_POST = _forward
-    do_OPTIONS = _forward
-    do_HEAD = _forward
 
 
 class ThreadedHttpsProxyServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -80,17 +50,21 @@ class ThreadedHttpsProxyServer(socketserver.ThreadingMixIn, socketserver.TCPServ
     ssl_ctx = None
 
     def process_request_thread(self, request, client_address):
+        backend = None
+        tls_sock = None
         try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             request.settimeout(10.0)
             first = request.recv(1, socket.MSG_PEEK)
             if not first:
-                self.shutdown_request(request)
                 return
-            # 0x16 = TLS Handshake record (ClientHello)
+
+            # 0x16 = TLS ClientHello -> wrap TLS and tunnel directly to backend
             if first[0] == 0x16:
                 tls_sock = self.ssl_ctx.wrap_socket(request, server_side=True)
-                self.finish_request(tls_sock, client_address)
-                self.shutdown_request(tls_sock)
+                backend = socket.create_connection((BACKEND_HOST, BACKEND_PORT), timeout=10.0)
+                backend.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                relay_bidirectional(tls_sock, backend)
                 return
 
             # Plain HTTP request on HTTPS port -> 302 redirect to https://
@@ -118,9 +92,23 @@ class ThreadedHttpsProxyServer(socketserver.ThreadingMixIn, socketserver.TCPServ
                 f"Connection: close\r\n\r\n"
             ).encode("latin1") + body
             request.sendall(resp)
-            self.shutdown_request(request)
         except Exception:
-            self.shutdown_request(request)
+            pass
+        finally:
+            if backend:
+                try:
+                    backend.close()
+                except Exception:
+                    pass
+            if tls_sock:
+                try:
+                    tls_sock.close()
+                except Exception:
+                    pass
+            try:
+                request.close()
+            except Exception:
+                pass
 
 
 def main():
@@ -130,9 +118,9 @@ def main():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=CERT_FILE, keyfile=KEY_FILE)
     ThreadedHttpsProxyServer.ssl_ctx = ctx
-    with ThreadedHttpsProxyServer((LISTEN_HOST, LISTEN_PORT), ProxyHandler) as httpd:
+    with ThreadedHttpsProxyServer((LISTEN_HOST, LISTEN_PORT), socketserver.BaseRequestHandler) as httpd:
         sys.stdout.write(
-            f"cloudphone-https listening on https://{LISTEN_HOST}:{LISTEN_PORT} -> "
+            f"cloudphone-https (HTTP+WS TLS tunnel) listening on https://{LISTEN_HOST}:{LISTEN_PORT} -> "
             f"http://{BACKEND_HOST}:{BACKEND_PORT}\n"
         )
         sys.stdout.flush()
