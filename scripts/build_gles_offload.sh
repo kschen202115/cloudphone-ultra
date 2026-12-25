@@ -44,28 +44,25 @@ build_arch() {
     rm -rf "$tmp_dir"
     mkdir -p "$tmp_dir"
 
-    local flags=(-shared -fPIC -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter
-                 -fvisibility=hidden -static-libstdc++ -I "${ROOT}/gles_offload")
-    local api_flags=(
-        '-DKHRONOS_APICALL=__attribute__((visibility("default")))'
-        '-DEGLAPI=__attribute__((visibility("default")))'
-        '-DGL_APICALL=__attribute__((visibility("default")))'
-    )
+    local core_flags=(-shared -fPIC -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter
+                      -fvisibility=hidden -static-libstdc++ -I "${ROOT}/gles_offload")
+    local shim_flags=(-shared -fPIC -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter
+                      -static-libstdc++ -I "${ROOT}/gles_offload")
 
     echo "[gles-offload] building ${bits}-bit core + EGL + GLESv2 shims..."
-    "$cxx" "${flags[@]}" \
+    "$cxx" "${core_flags[@]}" \
         -Wl,-soname,libcloudphone_gles_core.so \
         "${ROOT}/gles_offload/gles_core.cpp" \
         -llog -ldl -Wl,--gc-sections -Wl,--exclude-libs,ALL \
         -o "${tmp_dir}/libcloudphone_gles_core.so"
 
-    "$cxx" "${flags[@]}" "${api_flags[@]}" \
+    "$cxx" "${shim_flags[@]}" \
         "${ROOT}/gles_offload/egl_shim.cpp" \
         -L "${tmp_dir}" -lcloudphone_gles_core \
         -llog -ldl -Wl,--gc-sections -Wl,--exclude-libs,ALL \
         -o "${OUT_DIR}/libEGL_cloudphone${bits}.so"
 
-    "$cxx" "${flags[@]}" "${api_flags[@]}" \
+    "$cxx" "${shim_flags[@]}" \
         "${ROOT}/gles_offload/gles2_shim.cpp" \
         -L "${tmp_dir}" -lcloudphone_gles_core \
         -llog -ldl -Wl,--gc-sections -Wl,--exclude-libs,ALL \
