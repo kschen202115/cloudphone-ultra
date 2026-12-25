@@ -49,6 +49,8 @@ struct alignas(64) ShmFrameHeader {
     uint32_t damage_y;
     uint32_t damage_w;
     uint32_t damage_h;
+    uint32_t pad0;              // keep 8-byte alignment for write_seq
+    std::atomic<uint64_t> write_seq;  // seqlock: odd while HWC writes YUV, even when stable
 };
 static_assert(sizeof(ShmFrameHeader) == 64, "ShmFrameHeader must stay 64 bytes");
 
@@ -195,7 +197,10 @@ public:
         hdr_->height = height_;
         hdr_->yuv_size = yuv_size_;
         hdr_->damage_x = hdr_->damage_y = hdr_->damage_w = hdr_->damage_h = 0;
+        hdr_->pad0 = 0;
+        hdr_->write_seq.store(0, std::memory_order_relaxed);
         hdr_->seq.store(0, std::memory_order_release);
+        in_write_ = false;
 
         // Non-blocking Unix domain datagram socket: the HWC never blocks on a
         // slow/absent agent (sendto is simply dropped when nobody is bound).
@@ -252,6 +257,13 @@ public:
         int ch = y1 - y0;
         if (cw <= 0 || ch <= 0) return false;
 
+        if (!in_write_) {
+            const uint64_t cur = hdr_->write_seq.load(std::memory_order_relaxed);
+            hdr_->write_seq.store((cur & ~1ull) + 1ull, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_acq_rel);
+            in_write_ = true;
+        }
+
         uint8_t* y_plane = yuv_buf_;
         uint8_t* u_plane = y_plane + static_cast<size_t>(width_) * height_;
         uint8_t* v_plane = u_plane + static_cast<size_t>(width_) * height_ / 4;
@@ -261,13 +273,18 @@ public:
     }
 
     // Publish the data written by ConvertRect(): update the damage bounding
-    // box, bump seq (release), then send a 1-byte datagram wake-up.
+    // box, close the seqlock write section, bump seq (release), then wake agent.
     void Commit(int x, int y, int w, int h, bool notify = true) {
         if (!hdr_) return;
         hdr_->damage_x = static_cast<uint32_t>(std::max(0, x));
         hdr_->damage_y = static_cast<uint32_t>(std::max(0, y));
         hdr_->damage_w = static_cast<uint32_t>(std::max(0, w));
         hdr_->damage_h = static_cast<uint32_t>(std::max(0, h));
+        if (in_write_) {
+            const uint64_t cur = hdr_->write_seq.load(std::memory_order_relaxed);
+            hdr_->write_seq.store((cur | 1ull) + 1ull, std::memory_order_release);
+            in_write_ = false;
+        }
         hdr_->seq.fetch_add(1, std::memory_order_release);
         if (notify) Notify();
     }
@@ -301,6 +318,7 @@ private:
     size_t total_size_ = 0;
     ShmFrameHeader* hdr_ = nullptr;
     uint8_t* yuv_buf_ = nullptr;
+    bool in_write_ = false;
 };
 
 }  // namespace hwcfast

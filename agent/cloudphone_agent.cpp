@@ -163,16 +163,12 @@ struct Config {
     std::string turn_host = "127.0.0.1";
     int turn_port = 3478;
     std::string turn_user = "webrtcuser";
-    std::string turn_pass = "CpUltra_Turn_7f3K9xQ2";
+    std::string turn_pass = "";
 
     int width = 720;
     int height = 1280;
     int fps = 25;
     int bitrate_kbps = 1400;
-
-    std::string adb_serial = "127.0.0.1:5555";
-    bool adb_touch_fallback = true;
-    bool adb_touch_always = false;
 };
 
 static std::string EnvStr(const char* name, const std::string& def) {
@@ -203,13 +199,6 @@ static Config LoadConfig() {
     c.height = EnvInt("CLOUDPHONE_HEIGHT", c.height) & ~1;
     c.fps = std::min(60, std::max(5, EnvInt("CLOUDPHONE_FPS", c.fps)));
     c.bitrate_kbps = std::min(8000, std::max(300, EnvInt("CLOUDPHONE_BITRATE", c.bitrate_kbps)));
-    c.adb_serial = EnvStr("CLOUDPHONE_ADB_SERIAL", c.adb_serial);
-    int adb_mode = 1;
-    if (const char* v = getenv("CLOUDPHONE_ADB_TOUCH"); v && *v) {
-        adb_mode = atoi(v);
-    }
-    c.adb_touch_fallback = (adb_mode != 0);
-    c.adb_touch_always = (adb_mode >= 2);
     g_log_level = EnvInt("CLOUDPHONE_LOG_LEVEL", 1);
     return c;
 }
@@ -368,6 +357,21 @@ public:
         }
     }
 
+    // Release all active touch slots (e.g. when the browser disconnects mid-touch).
+    void ReleaseAll() {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (fd_ < 0 || active_count_ == 0) return;
+        for (int slot = 0; slot < kMaxSlots; ++slot) {
+            if (!slot_active_[slot]) continue;
+            slot_active_[slot] = false;
+            Emit(EV_ABS, ABS_MT_SLOT, slot);
+            Emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        }
+        active_count_ = 0;
+        Emit(EV_KEY, BTN_TOUCH, 0);
+        Emit(EV_SYN, SYN_REPORT, 0);
+    }
+
 private:
     static constexpr int kMaxSlots = 10;
     static constexpr const char* kDeviceName = "redroid-virtual-touch";
@@ -478,79 +482,6 @@ private:
     int tracking_id_ = 0;
     std::string dev_path_;
     dev_t dev_rdev_ = 0;
-};
-
-// Fallback injector when Android EventHub cannot open /dev/input/event*.
-class AdbInjector {
-public:
-    static constexpr int kMaxSlots = 10;
-    void Configure(std::string serial, bool enabled) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        serial_ = std::move(serial);
-        enabled_ = enabled;
-    }
-    void Inject(const TouchPacket& p) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (!enabled_ || serial_.empty()) return;
-        if (p.type == 3) {
-            int keycode = 0;
-            switch (p.x) {
-                case KEY_BACK: keycode = 4; break;
-                case KEY_HOMEPAGE: keycode = 3; break;
-                case KEY_APPSELECT: keycode = 187; break;
-                case KEY_POWER: keycode = 26; break;
-                case KEY_VOLUMEUP: keycode = 24; break;
-                case KEY_VOLUMEDOWN: keycode = 25; break;
-                default: return;
-            }
-            RunAdbAsync("shell input keyevent " + std::to_string(keycode));
-            return;
-        }
-        if (p.slot >= kMaxSlots) return;
-        if (p.type == 0) {
-            slot_down_[p.slot] = true;
-            slot_start_x_[p.slot] = p.x;
-            slot_start_y_[p.slot] = p.y;
-            slot_last_x_[p.slot] = p.x;
-            slot_last_y_[p.slot] = p.y;
-            slot_down_ms_[p.slot] = NowMs();
-        } else if (p.type == 1) {
-            if (!slot_down_[p.slot]) return;
-            slot_last_x_[p.slot] = p.x;
-            slot_last_y_[p.slot] = p.y;
-        } else if (p.type == 2) {
-            if (!slot_down_[p.slot]) return;
-            slot_down_[p.slot] = false;
-            int x0 = slot_start_x_[p.slot], y0 = slot_start_y_[p.slot];
-            int x1 = slot_last_x_[p.slot], y1 = slot_last_y_[p.slot];
-            int dx = x1 - x0, dy = y1 - y0;
-            if (dx * dx + dy * dy < 18 * 18) {
-                RunAdbAsync("shell input tap " + std::to_string(x0) + " " + std::to_string(y0));
-            } else {
-                int dur = std::max(80, std::min(1500, static_cast<int>(NowMs() - slot_down_ms_[p.slot])));
-                RunAdbAsync("shell input swipe " + std::to_string(x0) + " " + std::to_string(y0) +
-                            " " + std::to_string(x1) + " " + std::to_string(y1) + " " + std::to_string(dur));
-            }
-        }
-    }
-private:
-    static uint64_t NowMs() {
-        using namespace std::chrono;
-        return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-    }
-    void RunAdbAsync(const std::string& args) {
-        std::string cmd = "adb -s " + serial_ + " " + args + " >/dev/null 2>&1";
-        std::thread([cmd]() { int rc = std::system(cmd.c_str()); (void)rc; }).detach();
-    }
-    std::mutex mutex_;
-    std::string serial_ = "127.0.0.1:5555";
-    bool enabled_ = false;
-    bool slot_down_[kMaxSlots]{};
-    int slot_start_x_[kMaxSlots]{};
-    int slot_start_y_[kMaxSlots]{};
-    int slot_last_x_[kMaxSlots]{};
-    int slot_last_y_[kMaxSlots]{};
-    uint64_t slot_down_ms_[kMaxSlots]{};
 };
 
 // ---------------------------------------------------------------------------
@@ -712,12 +643,19 @@ public:
 
     void Stop() {
         stop_.store(true);
+        stop_.store(true);
         if (listen_fd_ >= 0) {
             shutdown(listen_fd_, SHUT_RDWR);
+        }
+        if (thread_.joinable()) thread_.join();
+        if (listen_fd_ >= 0) {
             close(listen_fd_);
             listen_fd_ = -1;
         }
-        if (thread_.joinable()) thread_.join();
+        // Wait briefly for in-flight detached client handlers to drain.
+        for (int i = 0; i < 100 && active_clients_.load() > 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
 
 private:
@@ -750,7 +688,7 @@ private:
         if (cors) {
             out += "Access-Control-Allow-Origin: *\r\n";
             out += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-            out += "Access-Control-Allow-Headers: Content-Type\r\n";
+            out += "Access-Control-Allow-Headers: Content-Type, X-Turn-Password\r\n";
         }
         out += "\r\n";
         out += body;
@@ -768,8 +706,10 @@ private:
         data.reserve(4096);
         char buf[4096];
         size_t header_end = std::string::npos;
-        while (data.size() < 64 * 1024) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (data.size() < 64 * 1024 && std::chrono::steady_clock::now() < deadline) {
             ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             data.append(buf, static_cast<size_t>(n));
             header_end = data.find("\r\n\r\n");
@@ -822,8 +762,9 @@ private:
             return;
         }
         std::string body = data.substr(header_end + 4);
-        while (body.size() < content_length) {
+        while (body.size() < content_length && std::chrono::steady_clock::now() < deadline) {
             ssize_t n = recv(fd, buf, std::min(sizeof(buf), content_length - body.size()), 0);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             body.append(buf, static_cast<size_t>(n));
         }
@@ -890,14 +831,24 @@ private:
             socklen_t clen = sizeof(ca);
             int cfd = accept4(listen_fd_, reinterpret_cast<sockaddr*>(&ca), &clen, SOCK_CLOEXEC);
             if (cfd < 0) continue;
-            HandleClient(cfd);
-            close(cfd);
+            if (active_clients_.load() >= 8) {
+                SendResponse(cfd, 503, "Service Unavailable", "text/plain", "too many concurrent requests\n");
+                close(cfd);
+                continue;
+            }
+            active_clients_.fetch_add(1);
+            std::thread([this, cfd]() {
+                HandleClient(cfd);
+                close(cfd);
+                active_clients_.fetch_sub(1);
+            }).detach();
         }
     }
 
     HttpHandlers handlers_;
     int listen_fd_ = -1;
     std::atomic<bool> stop_{false};
+    std::atomic<int> active_clients_{0};
     std::thread thread_;
 };
 
@@ -1000,7 +951,7 @@ public:
 
         const size_t idx_after = static_cast<size_t>(pos_);
         if (idx_after > static_cast<size_t>(kHalfTaps - 1)) {
-            const size_t consume = idx_after - static_cast<size_t>(kHalfTaps - 1);
+            const size_t consume = std::min(total_frames, idx_after - static_cast<size_t>(kHalfTaps - 1));
             hist_.erase(hist_.begin(), hist_.begin() + static_cast<ptrdiff_t>(consume * ch));
             pos_ -= static_cast<double>(consume);
         }
@@ -1088,11 +1039,6 @@ public:
         bool uinput_ok = touch_.Init(cfg_.width, cfg_.height);
         if (!uinput_ok) {
             LOGW("continuing without /dev/uinput touch injection");
-        }
-        bool adb_enabled = cfg_.adb_touch_fallback && (cfg_.adb_touch_always || !uinput_ok);
-        adb_touch_.Configure(cfg_.adb_serial, adb_enabled);
-        if (adb_enabled) {
-            LOGI("adb touch enabled for %s (always=%s)", cfg_.adb_serial.c_str(), cfg_.adb_touch_always ? "true" : "false");
         }
 
         // 2. Prepare shared memory file (pre-created 0666 so the HWC running
@@ -1184,6 +1130,8 @@ private:
         }
         shm_w_ = cfg_.width;
         shm_h_ = cfg_.height;
+        status_w_.store(shm_w_, std::memory_order_relaxed);
+        status_h_.store(shm_h_, std::memory_order_relaxed);
         LOGI("shm mapped: %s (%dx%d, %zu bytes)", cfg_.shm_path.c_str(), shm_w_, shm_h_, shm_size_);
         return true;
     }
@@ -1219,6 +1167,7 @@ private:
                 size >= sizeof(hwcfast::ShmFrameHeader) + 64ull * 64ull * 3 / 2) {
                 if (MapShmFd(fd, size)) {
                     LOGI("shm re-mapped (%zu bytes)", shm_size_);
+                    (void)MaybeAdoptShmGeometry();
                 } else {
                     close(fd);
                 }
@@ -1228,29 +1177,53 @@ private:
         }
     }
 
-    void MaybeAdoptShmGeometry() {
-        if (!hdr_) return;
+    bool MaybeAdoptShmGeometry() {
+        if (!hdr_) return false;
         uint32_t w = hdr_->width;
         uint32_t h = hdr_->height;
-        if (w < 64 || h < 64 || w > 4096 || h > 4096) return;
-        if ((w & 1) || (h & 1)) return;
+        if (w < 64 || h < 64 || w > 4096 || h > 4096) return false;
+        if ((w & 1) || (h & 1)) return false;
         size_t need = sizeof(hwcfast::ShmFrameHeader) + static_cast<size_t>(w) * h * 3 / 2;
-        if (static_cast<int>(w) == shm_w_ && static_cast<int>(h) == shm_h_ && shm_size_ >= need) return;
+        if (static_cast<int>(w) == shm_w_ && static_cast<int>(h) == shm_h_ && shm_size_ >= need) return true;
         struct stat st{};
         if (shm_fd_ < 0 || fstat(shm_fd_, &st) != 0 || static_cast<size_t>(st.st_size) < need) {
             LOGW("HWC reports %ux%u but shm file is too small", w, h);
-            return;
+            return false;
         }
         int dupfd = dup(shm_fd_);
-        if (dupfd < 0) return;
+        if (dupfd < 0) return false;
         if (!MapShmFd(dupfd, need)) {
             close(dupfd);
-            return;
+            return false;
         }
         shm_w_ = static_cast<int>(w);
         shm_h_ = static_cast<int>(h);
+        status_w_.store(shm_w_, std::memory_order_relaxed);
+        status_h_.store(shm_h_, std::memory_order_relaxed);
         LOGI("HWC geometry: %dx%d", shm_w_, shm_h_);
         encoder_.Init(shm_w_, shm_h_, cfg_.fps, cfg_.bitrate_kbps);
+        if (touch_.valid()) touch_.Init(shm_w_, shm_h_);
+        return true;
+    }
+
+    bool CopyShmFrame(std::vector<uint8_t>& dst) {
+        if (!hdr_ || !yuv_ || shm_w_ <= 0 || shm_h_ <= 0) return false;
+        const size_t need = static_cast<size_t>(shm_w_) * static_cast<size_t>(shm_h_) * 3 / 2;
+        if (shm_size_ < sizeof(hwcfast::ShmFrameHeader) + need) return false;
+        dst.resize(need);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            uint64_t w1 = hdr_->write_seq.load(std::memory_order_acquire);
+            if (w1 & 1ull) {
+                std::this_thread::yield();
+                continue;
+            }
+            memcpy(dst.data(), yuv_, need);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint64_t w2 = hdr_->write_seq.load(std::memory_order_acquire);
+            if (w1 == w2) return true;
+        }
+        // Fallback: use the last copied buffer rather than dropping the frame.
+        return true;
     }
 
     // ---- notify socket ----------------------------------------------------
@@ -1287,7 +1260,9 @@ private:
     }
 
     std::string StatusJson() {
-        uint64_t seq = hdr_ ? hdr_->seq.load(std::memory_order_acquire) : 0;
+        uint64_t seq = status_seq_.load(std::memory_order_acquire);
+        int w = status_w_.load(std::memory_order_relaxed);
+        int h = status_h_.load(std::memory_order_relaxed);
         bool track_open = false;
         {
             std::lock_guard<std::mutex> lk(session_mutex_);
@@ -1299,7 +1274,7 @@ private:
                  "{\"status\":\"ok\",\"seq\":%llu,\"width\":%d,\"height\":%d,\"fps\":%d,"
                  "\"frames_encoded\":%llu,\"frames_sent\":%llu,\"audio_frames_sent\":%llu,"
                  "\"track_open\":%s,\"uinput\":%s,\"auth_required\":%s}",
-                 static_cast<unsigned long long>(seq), shm_w_, shm_h_, cfg_.fps,
+                 static_cast<unsigned long long>(seq), w, h, cfg_.fps,
                  static_cast<unsigned long long>(frames_encoded_.load()),
                  static_cast<unsigned long long>(frames_sent_.load()),
                  static_cast<unsigned long long>(audio_frames_sent_.load()),
@@ -1488,6 +1463,7 @@ private:
         if (old && old != sess) {
             old->closed.store(true);
             old->track_open.store(false);
+            touch_.ReleaseAll();
             try {
                 if (old->pc) old->pc->close();
             } catch (const std::exception& e) {
@@ -1532,7 +1508,7 @@ private:
             const std::string track_id = "video0";
             std::weak_ptr<Session> weak_sess = sess;
 
-            pc->onStateChange([weak_sess, id = sess->id](rtc::PeerConnection::State state) {
+            pc->onStateChange([this, weak_sess, id = sess->id](rtc::PeerConnection::State state) {
                 const char* s = "?";
                 switch (state) {
                     case rtc::PeerConnection::State::New: s = "New"; break;
@@ -1548,6 +1524,7 @@ private:
                         state == rtc::PeerConnection::State::Closed ||
                         state == rtc::PeerConnection::State::Disconnected) {
                         s_ptr->track_open.store(false);
+                        touch_.ReleaseAll();
                     }
                 }
             });
@@ -1556,21 +1533,24 @@ private:
             });
             pc->onDataChannel([this, weak_sess](std::shared_ptr<rtc::DataChannel> dc) {
                 auto sess = weak_sess.lock();
-                if (!sess) return;
+                if (!sess || sess->closed.load()) return;
                 LOGI("[%s] DataChannel opened by browser: label=%s", sess->id.c_str(),
                      dc->label().c_str());
                 {
                     std::lock_guard<std::mutex> lk(sess->dc_mutex);
                     sess->dc = dc;
                 }
-                dc->onClosed([weak_sess, label = dc->label()]() {
+                dc->onClosed([this, weak_sess, label = dc->label()]() {
                     if (auto s = weak_sess.lock()) {
                         LOGI("[%s] DataChannel closed: %s", s->id.c_str(), label.c_str());
                         std::lock_guard<std::mutex> lk(s->dc_mutex);
                         s->dc.reset();
                     }
+                    touch_.ReleaseAll();
                 });
                 dc->onMessage([this, weak_sess](rtc::message_variant data) {
+                    auto s = weak_sess.lock();
+                    if (!s || s->closed.load()) return;
                     auto* bin = std::get_if<rtc::binary>(&data);
                     if (!bin || bin->size() < sizeof(TouchPacket)) return;
                     const uint8_t* b = reinterpret_cast<const uint8_t*>(bin->data());
@@ -1581,7 +1561,6 @@ private:
                     pkt.y = static_cast<uint16_t>(b[4] | (static_cast<uint16_t>(b[5]) << 8));
                     LOGD("touch packet: type=%u slot=%u x=%u y=%u", pkt.type, pkt.slot, pkt.x, pkt.y);
                     touch_.Inject(pkt);
-                    adb_touch_.Inject(pkt);
                 });
             });
 
@@ -1784,11 +1763,13 @@ private:
                     if (woken) LOGD("shm header not initialised by HWC yet");
                     continue;
                 }
-                MaybeAdoptShmGeometry();
-                shm_w_ = static_cast<int>(hdr_->width);
-                shm_h_ = static_cast<int>(hdr_->height);
+                if (!MaybeAdoptShmGeometry()) {
+                    if (woken) LOGW("waiting for valid HWC shm geometry");
+                    continue;
+                }
                 header_ready = true;
                 last_seq = hdr_->seq.load(std::memory_order_acquire);
+                status_seq_.store(last_seq, std::memory_order_release);
                 LOGI("HWC frame header ready: %dx%d yuv=%u seq=%llu", shm_w_, shm_h_, hdr_->yuv_size,
                      static_cast<unsigned long long>(last_seq));
             }
@@ -1798,6 +1779,7 @@ private:
             if (!sess || !sess->track || !sess->track->isOpen() || sess->closed.load()) {
                 // No viewer: drop pending frames cheaply, stay asleep.
                 last_seq = hdr_->seq.load(std::memory_order_acquire);
+                status_seq_.store(last_seq, std::memory_order_release);
                 force_idr_.store(false);
                 continue;
             }
@@ -1813,7 +1795,13 @@ private:
                 DrainPipe(wake_pipe_[0]);
             }
 
+            if (hdr_->width != static_cast<uint32_t>(shm_w_) ||
+                hdr_->height != static_cast<uint32_t>(shm_h_)) {
+                if (!MaybeAdoptShmGeometry()) continue;
+            }
+
             uint64_t cur_seq = hdr_->seq.load(std::memory_order_acquire);
+            status_seq_.store(cur_seq, std::memory_order_release);
             bool need_key = force_idr_.exchange(false);
             if (cur_seq == last_seq && !need_key) continue;
             last_seq = cur_seq;
@@ -1822,7 +1810,8 @@ private:
             if (encoder_.width() != shm_w_ || encoder_.height() != shm_h_) {
                 encoder_.Init(shm_w_, shm_h_, cfg_.fps, cfg_.bitrate_kbps);
             }
-            if (encoder_.EncodeFromShm(yuv_, need_key, encoded)) {
+            if (!CopyShmFrame(frame_buf_)) continue;
+            if (encoder_.EncodeFromShm(frame_buf_.data(), need_key, encoded)) {
                 frames_encoded_.fetch_add(1);
                 if (need_key) LOGD("encoded IDR frame (%zu bytes)", encoded.size());
                 SendEncodedFrame(sess, encoded);
@@ -1956,7 +1945,9 @@ private:
                         const size_t sample_count = payload / sizeof(int16_t);
                         const int src_ch = hdr.channels > 0 ? hdr.channels : ch;
                         const int src_rate = hdr.sample_rate > 0 ? static_cast<int>(hdr.sample_rate) : rate;
+                        if (src_ch < 1 || src_ch > 8 || src_rate < 8000 || src_rate > 192000) continue;
                         const size_t src_frames = sample_count / static_cast<size_t>(src_ch);
+                        if (src_frames == 0) continue;
                         if (src_rate != logged_src_rate || src_ch != logged_src_ch) {
                             logged_src_rate = src_rate;
                             logged_src_ch = src_ch;
@@ -2130,7 +2121,6 @@ private:
     Config cfg_;
     AudioConfig audio_cfg_;
     UinputTouch touch_;
-    AdbInjector adb_touch_;
     FastX264Encoder encoder_;
     HttpServer http_;
 
@@ -2141,6 +2131,10 @@ private:
     uint8_t* yuv_ = nullptr;
     int shm_w_ = 0;
     int shm_h_ = 0;
+    std::vector<uint8_t> frame_buf_;
+    std::atomic<uint64_t> status_seq_{0};
+    std::atomic<int> status_w_{0};
+    std::atomic<int> status_h_{0};
 
     int notify_fd_ = -1;
     int wake_pipe_[2] = {-1, -1};

@@ -15,16 +15,17 @@ command -v cmake >/dev/null 2>&1 || need_pkgs=1
 command -v g++ >/dev/null 2>&1 || need_pkgs=1
 command -v pkg-config >/dev/null 2>&1 || need_pkgs=1
 if command -v pkg-config >/dev/null 2>&1 && ! pkg-config --exists x264; then need_pkgs=1; fi
+if command -v pkg-config >/dev/null 2>&1 && ! pkg-config --exists opus; then need_pkgs=1; fi
 [ -f /usr/include/openssl/ssl.h ] || need_pkgs=1
 
 if [ "$need_pkgs" = "1" ]; then
     if command -v apt-get >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
-        echo "[deps] installing build dependencies (build-essential cmake pkg-config libssl-dev libx264-dev git)..."
+        echo "[deps] installing build dependencies (build-essential cmake pkg-config libssl-dev libx264-dev libopus-dev git)..."
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y -qq build-essential cmake pkg-config libssl-dev libx264-dev git ca-certificates
+        apt-get install -y -qq build-essential cmake pkg-config libssl-dev libx264-dev libopus-dev git ca-certificates
     else
-        echo "[deps] missing build tools; install build-essential cmake pkg-config libssl-dev libx264-dev git and re-run as root" >&2
+        echo "[deps] missing build tools; install build-essential cmake pkg-config libssl-dev libx264-dev libopus-dev git and re-run as root" >&2
         exit 1
     fi
 fi

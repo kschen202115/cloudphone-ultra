@@ -24,12 +24,99 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DATA_DIR="${SCRIPT_DIR}/data/redroid1"
-TURN_CONF="${SCRIPT_DIR}/turnserver.conf"
+TURN_TEMPLATE="${SCRIPT_DIR}/turnserver.conf"
+TURN_CONF="/etc/cloudphone/turnserver.conf"
 
-TURN_USER="$(sed -n 's/^user=\([^:]*\):.*/\1/p' "${TURN_CONF}" | head -n1)"
-TURN_PASS="$(sed -n 's/^user=[^:]*:\(.*\)/\1/p' "${TURN_CONF}" | head -n1)"
-TURN_USER="${TURN_USER:-webrtcuser}"
-TURN_PASS="${TURN_PASS:-CpUltra_Turn_7f3K9xQ2}"
+read_env_val() {
+    local file="$1" key="$2"
+    [ -f "${file}" ] || return 0
+    grep -E "^${key}=" "${file}" | tail -n1 | cut -d= -f2- || true
+}
+
+mkdir -p /opt/cloudphone /etc/cloudphone
+
+# Resolve TURN credentials and IPs: env overrides > existing /etc/cloudphone/turnserver.conf
+# > existing /etc/cloudphone/agent.env > non-placeholder repo turnserver.conf > auto-detect/generate.
+EXISTING_TURN_USER=""
+EXISTING_TURN_PASS=""
+EXISTING_EXT_IP=""
+EXISTING_RELAY_IP=""
+for src in "${TURN_CONF}" "${TURN_TEMPLATE}"; do
+    if [ -f "${src}" ]; then
+        u="$(sed -n 's/^user=\([^:]*\):.*/\1/p' "${src}" | head -n1 || true)"
+        p="$(sed -n 's/^user=[^:]*:\(.*\)/\1/p' "${src}" | head -n1 || true)"
+        e="$(sed -n 's/^external-ip=\(.*\)/\1/p' "${src}" | head -n1 || true)"
+        r="$(sed -n 's/^relay-ip=\(.*\)/\1/p' "${src}" | head -n1 || true)"
+        [ -z "${EXISTING_TURN_USER}" ] && [ -n "${u}" ] && EXISTING_TURN_USER="${u}"
+        if [ -z "${EXISTING_TURN_PASS}" ] && [ -n "${p}" ] && [ "${p}" != "CHANGE_ME_STRONG_PASSWORD" ]; then
+            EXISTING_TURN_PASS="${p}"
+        fi
+        if [ -z "${EXISTING_EXT_IP}" ] && [ -n "${e}" ] && ! printf '%s' "${e}" | grep -q 'YOUR_'; then
+            EXISTING_EXT_IP="${e}"
+        fi
+        if [ -z "${EXISTING_RELAY_IP}" ] && [ -n "${r}" ] && ! printf '%s' "${r}" | grep -q 'YOUR_'; then
+            EXISTING_RELAY_IP="${r}"
+        fi
+    fi
+done
+if [ -f /etc/cloudphone/agent.env ]; then
+    [ -z "${EXISTING_TURN_USER}" ] && EXISTING_TURN_USER="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_TURN_USER)"
+    [ -z "${EXISTING_TURN_PASS}" ] && EXISTING_TURN_PASS="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_TURN_PASS)"
+fi
+
+TURN_USER="${CLOUDPHONE_TURN_USER:-${EXISTING_TURN_USER:-webrtcuser}}"
+TURN_PASS="${CLOUDPHONE_TURN_PASS:-${EXISTING_TURN_PASS:-}}"
+TURN_PASS_GENERATED=0
+if [ -z "${TURN_PASS}" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+        TURN_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20)"
+    else
+        TURN_PASS="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20 || true)"
+    fi
+    TURN_PASS_GENERATED=1
+fi
+
+PRIVATE_IP="${CLOUDPHONE_PRIVATE_IP:-${EXISTING_RELAY_IP:-}}"
+if [ -z "${PRIVATE_IP}" ]; then
+    PRIVATE_IP="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \([0-9.]*\).*/\1/p' | head -n1 || true)"
+    [ -z "${PRIVATE_IP}" ] && PRIVATE_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    PRIVATE_IP="${PRIVATE_IP:-127.0.0.1}"
+fi
+PUBLIC_IP="${CLOUDPHONE_PUBLIC_IP:-}"
+if [ -z "${PUBLIC_IP}" ] && [ -n "${EXISTING_EXT_IP}" ]; then
+    PUBLIC_IP="${EXISTING_EXT_IP%%/*}"
+fi
+if [ -z "${PUBLIC_IP}" ]; then
+    PUBLIC_IP="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+    PUBLIC_IP="${PUBLIC_IP:-${PRIVATE_IP}}"
+fi
+if [ "${PUBLIC_IP}" != "${PRIVATE_IP}" ]; then
+    TURN_EXT_IP="${PUBLIC_IP}/${PRIVATE_IP}"
+else
+    TURN_EXT_IP="${PUBLIC_IP}"
+fi
+
+cat >"${TURN_CONF}" <<EOF
+listening-port=3478
+fingerprint
+lt-cred-mech
+user=${TURN_USER}:${TURN_PASS}
+realm=cloudphone.local
+external-ip=${TURN_EXT_IP}
+relay-ip=${PRIVATE_IP}
+min-port=49152
+max-port=49200
+no-multicast-peers
+no-cli
+no-tls
+no-dtls
+log-file=stdout
+EOF
+chmod 644 "${TURN_CONF}"
+echo "configured ${TURN_CONF} (external-ip=${TURN_EXT_IP}, relay-ip=${PRIVATE_IP}, user=${TURN_USER})"
+if [ "${TURN_PASS_GENERATED}" = "1" ]; then
+    echo "GENERATED TURN PASSWORD (save this for browser login): ${TURN_PASS}"
+fi
 
 echo "== [1/7] kernel modules (binder_linux, uinput, zram) =="
 cat >/etc/modprobe.d/cloudphone-binder.conf <<'EOF'
@@ -60,23 +147,48 @@ if command -v udevadm >/dev/null 2>&1; then
     udevadm trigger --subsystem-match=input 2>/dev/null || true
 fi
 
-echo "== [2/7] zram swap (LZ4, 2G) =="
-if [ -e /sys/block/zram0 ]; then
-    if ! swapon --show=NAME --noheadings 2>/dev/null | grep -q '^/dev/zram0$'; then
-        if [ "$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)" != "0" ]; then
-            echo 1 >/sys/block/zram0/reset 2>/dev/null || true
-        fi
-        (echo lz4 >/sys/block/zram0/comp_algorithm 2>/dev/null) || \
-            (echo lz4hc >/sys/block/zram0/comp_algorithm 2>/dev/null) || true
-        echo 2G >/sys/block/zram0/disksize
-        mkswap /dev/zram0 >/dev/null
-        swapon -p 100 /dev/zram0
-        echo "zram0 enabled: $(cat /sys/block/zram0/comp_algorithm 2>/dev/null | tr -d '[]' | head -n1)"
-    else
-        echo "zram0 already active"
-    fi
-else
+echo "== [2/7] zram swap (LZ4, 2G, persistent via systemd) =="
+cat >/usr/local/sbin/cloudphone-zram-setup.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+modprobe zram 2>/dev/null || true
+if [ ! -e /sys/block/zram0 ]; then
     echo "WARN: /sys/block/zram0 missing (zram module not loaded)" >&2
+    exit 0
+fi
+if swapon --show=NAME --noheadings 2>/dev/null | grep -q '^/dev/zram0$'; then
+    exit 0
+fi
+if [ "$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)" != "0" ]; then
+    echo 1 >/sys/block/zram0/reset 2>/dev/null || true
+fi
+(echo lz4 >/sys/block/zram0/comp_algorithm 2>/dev/null) || \
+    (echo lz4hc >/sys/block/zram0/comp_algorithm 2>/dev/null) || true
+echo 2G >/sys/block/zram0/disksize
+mkswap /dev/zram0 >/dev/null
+swapon -p 100 /dev/zram0
+EOF
+chmod 755 /usr/local/sbin/cloudphone-zram-setup.sh
+cat >/etc/systemd/system/cloudphone-zram.service <<'EOF'
+[Unit]
+Description=Configure LZ4 zram0 swap for cloudphone-ultra
+DefaultDependencies=no
+After=systemd-modules-load.service local-fs.target
+Before=docker.service cloudphone-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudphone-zram-setup.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload 2>/dev/null || true
+systemctl enable cloudphone-zram.service >/dev/null 2>&1 || true
+/usr/local/sbin/cloudphone-zram-setup.sh
+if swapon --show=NAME --noheadings 2>/dev/null | grep -q '^/dev/zram0$'; then
+    echo "zram0 active: $(cat /sys/block/zram0/comp_algorithm 2>/dev/null | tr -d '[]' | head -n1)"
 fi
 cat >/etc/sysctl.d/99-cloudphone.conf <<'EOF'
 vm.swappiness=100
@@ -104,23 +216,15 @@ echo "== [4/7] agent environment + pre-created shared memory =="
 install -d -m 0755 "${DATA_DIR}/local/tmp"
 SHM_FILE="${DATA_DIR}/local/tmp/hwc_fb.shm"
 COMPOSE_ENV="${SCRIPT_DIR}/.env"
-read_env_val() {
-    local file="$1" key="$2"
-    [ -f "${file}" ] || return 0
-    grep -E "^${key}=" "${file}" | tail -n1 | cut -d= -f2- || true
-}
 EXISTING_W="$(read_env_val "${COMPOSE_ENV}" REDROID_WIDTH)"
 EXISTING_H="$(read_env_val "${COMPOSE_ENV}" REDROID_HEIGHT)"
 EXISTING_DPI="$(read_env_val "${COMPOSE_ENV}" REDROID_DPI)"
 EXISTING_FPS="$(read_env_val "${COMPOSE_ENV}" REDROID_FPS)"
-EXISTING_ADB_TOUCH="0"
 EXISTING_BITRATE=""
 if [ -f /etc/cloudphone/agent.env ]; then
     [ -z "${EXISTING_W}" ] && EXISTING_W="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_WIDTH)"
     [ -z "${EXISTING_H}" ] && EXISTING_H="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_HEIGHT)"
     [ -z "${EXISTING_FPS}" ] && EXISTING_FPS="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_FPS)"
-    v="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_ADB_TOUCH)"
-    [ -n "${v}" ] && EXISTING_ADB_TOUCH="${v}"
     EXISTING_BITRATE="$(read_env_val /etc/cloudphone/agent.env CLOUDPHONE_BITRATE)"
 fi
 REDROID_W="${REDROID_WIDTH:-${EXISTING_W:-720}}"
@@ -148,7 +252,6 @@ cat >/etc/cloudphone/agent.env <<EOF
 CLOUDPHONE_SHM=${DATA_DIR}/local/tmp/hwc_fb.shm
 CLOUDPHONE_SOCK=${DATA_DIR}/local/tmp/hwc_notify.sock
 CLOUDPHONE_AUDIO_SOCK=${DATA_DIR}/local/tmp/audio_pcm.sock
-CLOUDPHONE_ADB_TOUCH=${CLOUDPHONE_ADB_TOUCH:-${EXISTING_ADB_TOUCH}}
 CLOUDPHONE_WIDTH=${REDROID_W}
 CLOUDPHONE_HEIGHT=${REDROID_H}
 CLOUDPHONE_LISTEN=0.0.0.0

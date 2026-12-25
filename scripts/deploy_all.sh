@@ -16,9 +16,9 @@ bash "${ROOT}/scripts/build_agent.sh"
 
 echo "== [3/6] 检查/下载 hwcomposer.redroid.so 与音频 HAL 产物 =="
 mkdir -p "$(dirname "${HWC_ARTIFACT}")"
+RESOLVED_TAG=""
 resolve_tag() {
-  if [ -n "${TAG:-}" ]; then
-    printf '%s' "${TAG}"
+  if [ -n "${RESOLVED_TAG}" ]; then
     return 0
   fi
   local api_url
@@ -27,23 +27,35 @@ resolve_tag() {
   else
     api_url="https://api.github.com/repos/${GH_REPO}/releases/tags/${RELEASE_TAG}"
   fi
-  TAG="$(curl -fsSL "${api_url}" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')"
-  [ -n "${TAG}" ] || { echo "failed to resolve release tag from ${api_url}" >&2; return 1; }
-  printf '%s' "${TAG}"
+  RESOLVED_TAG="$(curl -fsSL --max-time 30 "${api_url}" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')"
+  [ -n "${RESOLVED_TAG}" ] || { echo "failed to resolve release tag from ${api_url}" >&2; return 1; }
+}
+
+download_atomic() {
+  local url="$1" dst="$2" max_time="${3:-120}"
+  local tmp="${dst}.tmp.$$"
+  rm -f "${tmp}"
+  if curl -fsSL --max-time "${max_time}" -o "${tmp}" "${url}" && [ -s "${tmp}" ]; then
+    mv -f "${tmp}" "${dst}"
+    return 0
+  fi
+  rm -f "${tmp}"
+  return 1
 }
 
 if [ ! -s "${HWC_ARTIFACT}" ]; then
-  tag="$(resolve_tag)"
-  curl -fsSL -o "${HWC_ARTIFACT}" "https://github.com/${GH_REPO}/releases/download/${tag}/hwcomposer.redroid.so"
+  resolve_tag
+  download_atomic "https://github.com/${GH_REPO}/releases/download/${RESOLVED_TAG}/hwcomposer.redroid.so" "${HWC_ARTIFACT}"
   chmod 644 "${HWC_ARTIFACT}"
 fi
 
 for asset in audio.primary.wrap64.so audio.primary.wrap32.so audio.primary.stock.so.64 audio.primary.stock.so.32; do
   dst="${ROOT}/deploy/artifacts/${asset}"
   if [ ! -s "${dst}" ]; then
-    tag="$(resolve_tag)"
-    curl -fsSL -o "${dst}" "https://github.com/${GH_REPO}/releases/download/${tag}/${asset}" || true
-    [ -s "${dst}" ] && chmod 644 "${dst}"
+    resolve_tag
+    if download_atomic "https://github.com/${GH_REPO}/releases/download/${RESOLVED_TAG}/${asset}" "${dst}"; then
+      chmod 644 "${dst}"
+    fi
   fi
 done
 
@@ -51,24 +63,8 @@ if [ ! -s "${ROOT}/deploy/artifacts/audio.primary.wrap64.so" ] && [ -x "${ROOT}/
   bash "${ROOT}/scripts/build_audio_hal.sh" || true
 fi
 
-if [ ! -s "${ROOT}/deploy/artifacts/audio.primary.redroid.so" ] && [ -s "${ROOT}/deploy/artifacts/audio.primary.wrap64.so" ]; then
-  cp "${ROOT}/deploy/artifacts/audio.primary.wrap64.so" "${ROOT}/deploy/artifacts/audio.primary.redroid.so"
-  chmod 644 "${ROOT}/deploy/artifacts/audio.primary.redroid.so"
-fi
-
-set_adb_touch_mode() {
-  local env_file="/etc/cloudphone/agent.env"
-  [ -f "${env_file}" ] || return 0
-  if grep -q "^CLOUDPHONE_ADB_TOUCH=" "${env_file}"; then
-    sed -i "s/^CLOUDPHONE_ADB_TOUCH=.*/CLOUDPHONE_ADB_TOUCH=0/" "${env_file}"
-  else
-    echo "CLOUDPHONE_ADB_TOUCH=0" >> "${env_file}"
-  fi
-}
-
 echo "== [4/6] 宿主机初始化与 systemd 安装 =="
 bash "${ROOT}/deploy/optimize_host.sh"
-set_adb_touch_mode
 
 echo "== [5/6] 构建并启动 redroid1 + coturn（无 KVM） =="
 COMPOSE_ARGS=(-f "${ROOT}/deploy/docker-compose.yml")
@@ -110,18 +106,19 @@ for _ in $(seq 1 40); do
 done
 echo "sys.boot_completed=${boot:-0}"
 bash "${ROOT}/deploy/optimize_host.sh"
-set_adb_touch_mode
 systemctl restart cloudphone-agent.service || true
 
 if command -v adb >/dev/null 2>&1; then
   adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
-  adb -s 127.0.0.1:5555 wait-for-device >/dev/null 2>&1 || true
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 20 adb -s 127.0.0.1:5555 wait-for-device >/dev/null 2>&1 || true
+  fi
   adb -s 127.0.0.1:5555 shell "settings put system pointer_location 0 && settings put system show_touches 0" >/dev/null 2>&1 || true
 
   if [ "${INSTALL_MICROG_VIA:-1}" = "1" ]; then
     ADB_DEV="127.0.0.1:5555"
-    APK_DIR="${MICROG_CACHE_DIR:-/tmp/cloudphone-apks}"
-    mkdir -p "${APK_DIR}"
+    APK_DIR="${MICROG_CACHE_DIR:-/var/cache/cloudphone/apks}"
+    install -d -m 0700 "${APK_DIR}"
 
     # 1) microG GmsCore + Companion (从 GitHub Releases 自动拉取，支持缓存复用)
     MICROG_TAG="${MICROG_TAG:-latest}"
@@ -134,10 +131,10 @@ if command -v adb >/dev/null 2>&1; then
     VENDING_URL="$(printf '%s' "${MICROG_RELEASE_JSON}" | grep -Eo 'https://[^"]*/com\.android\.vending-[0-9]+\.apk' | head -n1 || true)"
 
     if [ -n "${GMS_URL}" ] && [ ! -s "${APK_DIR}/microg-gms.apk" ]; then
-      curl -fsSL --max-time 120 -o "${APK_DIR}/microg-gms.apk" "${GMS_URL}" || true
+      download_atomic "${GMS_URL}" "${APK_DIR}/microg-gms.apk" 120 || true
     fi
     if [ -n "${VENDING_URL}" ] && [ ! -s "${APK_DIR}/microg-vending.apk" ]; then
-      curl -fsSL --max-time 120 -o "${APK_DIR}/microg-vending.apk" "${VENDING_URL}" || true
+      download_atomic "${VENDING_URL}" "${APK_DIR}/microg-vending.apk" 120 || true
     fi
     for apk in "${APK_DIR}/microg-gms.apk" "${APK_DIR}/microg-vending.apk"; do
       if [ -s "${apk}" ]; then
@@ -149,7 +146,7 @@ if command -v adb >/dev/null 2>&1; then
     VIA_APK="${VIA_APK_PATH:-${APK_DIR}/via.apk}"
     VIA_URL="${VIA_APK_URL:-https://res.viayoo.com/v1/via-release-cn.apk}"
     if [ ! -s "${VIA_APK}" ] && [ -n "${VIA_URL}" ]; then
-      curl -fsSL --max-time 120 -o "${VIA_APK}" "${VIA_URL}" || true
+      download_atomic "${VIA_URL}" "${VIA_APK}" 120 || true
     fi
     if [ -s "${VIA_APK}" ]; then
       adb -s "${ADB_DEV}" install -r -d "${VIA_APK}" >/dev/null 2>&1 || true
@@ -159,7 +156,7 @@ if command -v adb >/dev/null 2>&1; then
     GPS_LOCATOR_APK="${GPS_LOCATOR_APK_PATH:-${APK_DIR}/gps-locator.apk}"
     if [ ! -s "${GPS_LOCATOR_APK}" ]; then
       if [ -n "${GPS_LOCATOR_APK_URL:-}" ]; then
-        curl -fsSL --max-time 120 -o "${GPS_LOCATOR_APK}" "${GPS_LOCATOR_APK_URL}" || true
+        download_atomic "${GPS_LOCATOR_APK_URL}" "${GPS_LOCATOR_APK}" 120 || true
       else
         GPS_LOCATOR_TAG="${GPS_LOCATOR_TAG:-latest}"
         if [ "${GPS_LOCATOR_TAG}" = "latest" ]; then
@@ -169,7 +166,7 @@ if command -v adb >/dev/null 2>&1; then
         fi
         GPS_LOCATOR_URL="$(printf '%s' "${GPS_LOCATOR_JSON}" | grep -Eo 'https://[^"]*/gps-locator-[^"]+\.apk' | head -n1 || true)"
         if [ -n "${GPS_LOCATOR_URL}" ]; then
-          curl -fsSL --max-time 120 -o "${GPS_LOCATOR_APK}" "${GPS_LOCATOR_URL}" || true
+          download_atomic "${GPS_LOCATOR_URL}" "${GPS_LOCATOR_APK}" 120 || true
         fi
       fi
     fi

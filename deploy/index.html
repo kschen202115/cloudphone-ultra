@@ -495,13 +495,19 @@
           video.srcObject = remoteStream;
         }
         if (e.track.kind === "audio") {
-          video.muted = false;
+          video.muted = userMuted;
           applyVolume();
           setStatus("收到音视频流");
         } else {
           setStatus("收到视频流");
         }
-        video.play().catch(() => {});
+        video.play().catch(() => {
+          // Autoplay policy may block unmuted playback on reload without a user
+          // gesture; fall back to muted playback instead of staying paused.
+          video.muted = true;
+          applyVolume();
+          video.play().catch(() => {});
+        });
       };
 
       // Reliable ordered channel: touch down/move/up must never be lost or
@@ -569,6 +575,7 @@
         if (session !== currentSession) return;
         const text = await res.text();
         if (res.status === 401) {
+          cleanupPeer();
           sessionStorage.removeItem("cloudphone_turn_pass");
           turnPassword = "";
           setAuthVisible(true);
@@ -581,6 +588,7 @@
         setStatus("已收到 answer，ICE 协商中…");
       } catch (err) {
         if (session !== currentSession) return;
+        cleanupPeer();
         console.error(err);
         setAuthVisible(true);
         setStatus(`连接失败：${err && err.message ? err.message : err}`);
@@ -677,6 +685,7 @@
     const volSlider = document.getElementById("vol-slider");
     const volLabel = document.getElementById("vol-label");
     const btnMute = document.getElementById("btn-mute");
+    let userMuted = false;
     function applyVolume() {
       const pct = Number(volSlider.value) || 0;
       video.volume = pct / 100;
@@ -684,12 +693,16 @@
       btnMute.textContent = (video.muted || pct === 0) ? "取消静音" : "静音";
     }
     volSlider.addEventListener("input", () => {
+      userMuted = false;
       video.muted = false;
       applyVolume();
+      video.play().catch(() => {});
     });
     btnMute.addEventListener("click", () => {
-      video.muted = !video.muted;
+      userMuted = !video.muted;
+      video.muted = userMuted;
       applyVolume();
+      if (!video.muted) video.play().catch(() => {});
     });
     applyVolume();
     document.getElementById("btn-reconnect").addEventListener("click", () => connect());

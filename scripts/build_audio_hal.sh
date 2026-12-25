@@ -24,12 +24,13 @@ NDK="$(find_ndk || true)"
 [ -n "$NDK" ] || { echo "[audio-hal] ANDROID_NDK_HOME not found" >&2; exit 1; }
 
 TOOLCHAIN="$(ls -d "$NDK"/toolchains/llvm/prebuilt/* | head -n 1)"
-CXX="${TOOLCHAIN}/bin/aarch64-linux-android31-clang++"
-[ -x "$CXX" ] || { echo "[audio-hal] compiler not found: $CXX" >&2; exit 1; }
+CXX64="${TOOLCHAIN}/bin/aarch64-linux-android31-clang++"
+CXX32="${TOOLCHAIN}/bin/armv7a-linux-androideabi31-clang++"
+[ -x "$CXX64" ] || { echo "[audio-hal] compiler not found: $CXX64" >&2; exit 1; }
 
 mkdir -p "$OUT_DIR"
 OUT="${OUT_DIR}/audio.primary.redroid.so"
-"$CXX" -shared -fPIC -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
+"$CXX64" -shared -fPIC -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
     -fvisibility=hidden \
     -I "${ROOT}/audio_patch" \
     "${ROOT}/audio_patch/audio_primary_redroid.cpp" \
@@ -37,3 +38,25 @@ OUT="${OUT_DIR}/audio.primary.redroid.so"
     -o "$OUT"
 chmod 644 "$OUT"
 echo "[audio-hal] built: $OUT"
+
+OUT_WRAP64="${OUT_DIR}/audio.primary.wrap64.so"
+"$CXX64" -shared -fPIC -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
+    -fvisibility=hidden \
+    -I "${ROOT}/audio_patch" \
+    "${ROOT}/audio_patch/audio_shim_wrap.cpp" \
+    -llog -ldl -Wl,--gc-sections -Wl,--exclude-libs,ALL \
+    -o "$OUT_WRAP64"
+chmod 644 "$OUT_WRAP64"
+echo "[audio-hal] built: $OUT_WRAP64"
+
+if [ -x "$CXX32" ]; then
+    OUT_WRAP32="${OUT_DIR}/audio.primary.wrap32.so"
+    "$CXX32" -shared -fPIC -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
+        -fvisibility=hidden \
+        -I "${ROOT}/audio_patch" \
+        "${ROOT}/audio_patch/audio_shim_wrap.cpp" \
+        -llog -ldl -Wl,--gc-sections -Wl,--exclude-libs,ALL \
+        -o "$OUT_WRAP32"
+    chmod 644 "$OUT_WRAP32"
+    echo "[audio-hal] built: $OUT_WRAP32"
+fi

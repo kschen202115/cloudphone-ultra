@@ -43,7 +43,7 @@ cloudphone-ultra/
 
 - **无 KVM 部署**：`deploy/docker-compose.yml` 使用 `privileged: true` + `androidboot.redroid_gpu_mode=guest`，不挂载 `/dev/kvm`（针对甲骨文等无kvm的服务器）。
 - **HWC2 软件合成路径**：`validateDisplay` 逐层检查是否能由 CPU 合成器精确绘制——支持 RGBA/RGBX 缓冲的 8 种翻转/旋转 transform、任意缩放（双线性）、基于缓冲尺寸缓存的子矩形 source crop、plane alpha、`NONE`/`PREMULTIPLIED`/`COVERAGE` 混合以及 `SOLID_COLOR` 纯色层；全部层可合成时统一走 `DEVICE`（纯色层保持 `SOLID_COLOR`），`presentDisplay` 只重绘 damage 包围盒（向外对齐到偶数像素），跳过被不透明层完全遮挡的区域，顶层不透明全屏层直接 NEON 转 I420，其余在内部 RGBA 缓冲中按 z 序软件合成后转 I420；仅当存在无法精确合成的层（未曾见过全帧尺寸的子矩形 source crop、非 RGBA/大小不匹配的 gralloc buffer、`SIDEBAND` 等）时整帧回退 `CLIENT`（SwiftShader），并将首个失败图层与原因限频写入 logcat 与 `dumpsys` 诊断（`fallback_reasons`/`last_fallback`）。`seq` 递增后通过 Unix datagram 唤醒 Agent。
-- **触控与按键注入**：浏览器 pointer 事件 → 6 字节小端二进制 DataChannel（`u8 type(0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y`）→ Agent 写入 `/dev/uinput`，支持 `CLOUDPHONE_ADB_TOUCH`（默认 `0` 关闭 ADB 注入以避免与 `uinput` 叠加产生二次触发；`1` 仅在 `uinput` 不可用时回退；`2` 始终双发）。
+- **触控与按键注入**：浏览器 pointer 事件 → 6 字节小端二进制 DataChannel（`u8 type(0=down,1=move,2=up,3=key), u8 slot, u16 x, u16 y`）→ Agent 写入 `/dev/uinput`（已彻底移除 ADB 触控模式，仅使用低延迟 `uinput` 注入，断连时自动释放所有按下的触控点）。
 - **宿主机 systemd Agent**：默认运行在宿主机，通过 `./data/redroid1:/data` 与容器共享 `hwc_fb.shm` 和 `hwc_notify.sock`。
 
 ---
@@ -124,7 +124,7 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 
 ## 2.1 音频下行（Audio HAL Tap + Opus WebRTC）
 
-- **包装层捕获**：`audio.primary.default.so` 委托原厂 `audio.primary.stock.so`（32/64 位），在 `wrapped_write` 中将 PCM 数据封装为 `ATAP` 数据报发送到 `/data/local/tmp/audio_pcm.sock`（宿主机映射为 `./data/redroid1/local/tmp/audio_pcm.sock`）。`deploy/optimize_host.sh` 会自动写入并保留 `CLOUDPHONE_AUDIO_SOCK` 与 `CLOUDPHONE_ADB_TOUCH`（默认 `0`），避免二次部署时丢失。
+- **包装层捕获**：`audio.primary.default.so` 委托原厂 `audio.primary.stock.so`（32/64 位），在 `wrapped_write` 中将 PCM 数据封装为 `ATAP` 数据报发送到 `/data/local/tmp/audio_pcm.sock`（宿主机映射为 `./data/redroid1/local/tmp/audio_pcm.sock`）。`deploy/optimize_host.sh` 会自动写入并保留 `CLOUDPHONE_AUDIO_SOCK` 及 `/etc/cloudphone/turnserver.conf` 中的 TURN 凭据与 IP，避免二次部署时丢失。
 - **Opus 编码与健康检查**：`cloudphone_agent` 接收 `ATAP` PCM 并通过 `libopus` 编码发送到 WebRTC 音轨；`GET /healthz` 返回 `track_open` 与 `audio_frames_sent`。
 - **前端音量控制**：`deploy/index.html` 提供 **音量- / 音量+**（按键 `114` / `115`）、**静音/取消静音** 与 **本地音量** 滑块（`0–100%`）。
 
@@ -140,7 +140,7 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 
 修改 TURN 密码需同步配置并重启服务：
 
-1. **默认凭据**（仅联调使用，建议尽快更换）：用户名 `webrtcuser`，密码 `CpUltra_Turn_7f3K9xQ2`。
+1. **TURN 凭据与配置**：首次运行 `deploy/optimize_host.sh` 或 `scripts/deploy_all.sh` 时会自动探测公网/私网 IP 并生成随机强密码写入 `/etc/cloudphone/turnserver.conf` 和 `/etc/cloudphone/agent.env`（也可提前通过 `CLOUDPHONE_TURN_USER` / `CLOUDPHONE_TURN_PASS` / `CLOUDPHONE_PUBLIC_IP` / `CLOUDPHONE_PRIVATE_IP` 环境变量指定；二次部署会自动保留已有配置）。
 2. **修改方式**：
    - 编辑 `deploy/turnserver.conf` 中的 `user=webrtcuser:<新密码>`；
    - 编辑 `deploy/index.html` 中的 `CONFIG.TURN_PASS`（作为本地回退/默认提示）；
@@ -155,4 +155,4 @@ adb -s 127.0.0.1:5555 shell getprop sys.boot_completed
 - 日常检查：`ps -o pid,pcpu,rss,etime,cmd -C cloudphone_agent`、`docker stats --no-stream redroid1 coturn`。
 - HWC 诊断：`adb -s 127.0.0.1:5555 shell dumpsys SurfaceFlinger | grep -A12 "Redroid Ultra HWC"` 可查看 `frames`（device/client/full/dirty）、`features`（solid/scaled/transformed/blended）、`last_fallback` 与 `fallback_reasons`；若 `client` 持续增长，按 `fallback_reasons` 定位无法由 CPU 合成器精确绘制的图层。
 - `POST /offer` 已支持基于 `CLOUDPHONE_TURN_PASS`（`X-Turn-Password` 请求头）的密码校验（未匹配返回 `401`），但公网暴露 `8080` 仍建议结合防火墙白名单或前置反向代理/HTTPS。
-- 产物与发布：`scripts/deploy_all.sh` 会自动编译 `cloudphone_agent` 并从 GitHub Release `latest`（当前为 `v0.2.0-artifacts`）补齐 `hwcomposer.redroid.so` 及 32/64 位音频 HAL 包装层/原厂库；若容器侧 `EventHub` 因权限无法打开 `/dev/input/event4`，可按需临时调整 `CLOUDPHONE_ADB_TOUCH`（`1` 或 `2`）排查。
+- 产物与发布：`scripts/deploy_all.sh` 会自动编译 `cloudphone_agent` 并从 GitHub Release `latest`（当前为 `v0.2.0-artifacts`）补齐 `hwcomposer.redroid.so` 及 32/64 位音频 HAL 包装层/原厂库；重跑一键脚本会保留 `./deploy/data/redroid1` 安卓数据目录以及 `/etc/cloudphone/turnserver.conf` 现有配置。

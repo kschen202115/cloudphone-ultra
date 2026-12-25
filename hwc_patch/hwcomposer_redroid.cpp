@@ -237,6 +237,7 @@ struct Display {
     // Validation result for the current frame.
     bool validated = false;
     bool all_device = false;
+    bool has_color_transform = false;
     bool state_changed = true;
     bool force_full_frame = true;  // sticky: layer added/removed since last present
     std::vector<std::pair<hwc2_layer_t, int32_t>> changed_types;
@@ -347,6 +348,15 @@ inline void blendPremulRow(uint8_t* dst, const uint8_t* src, int w) {
     }
 #endif
     if (x < w) blendPremulRowScalar(dst + x * 4, src + x * 4, w - x);
+}
+
+int32_t dupFence(int32_t fd) {
+    if (fd < 0) return -1;
+    int32_t duped = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (duped < 0) {
+        LOGW("dupFence(%d) failed: %s", fd, std::strerror(errno));
+    }
+    return duped;
 }
 
 void waitAndCloseFence(int32_t fd, int timeout_ms = 100) {
@@ -658,15 +668,17 @@ inline void blendPixel(uint8_t* d, int sr, int sg, int sb, int sa, int32_t blend
     }
     if (pa <= 0) return;
     const int aeff = (sa * pa + 127) / 255;
-    if (aeff <= 0) return;
     const int inv = 255 - aeff;
     if (blend == HWC2_BLEND_MODE_PREMULTIPLIED) {
-        // Source is already premultiplied by its per-pixel alpha.
+        // Source is already premultiplied by its per-pixel alpha; even if sa==0,
+        // non-zero RGB represents additive glow and must not be dropped.
+        if (aeff <= 0 && sr == 0 && sg == 0 && sb == 0) return;
         d[0] = hwcfast::clamp_u8((sr * pa + d[0] * inv + 127) / 255);
         d[1] = hwcfast::clamp_u8((sg * pa + d[1] * inv + 127) / 255);
         d[2] = hwcfast::clamp_u8((sb * pa + d[2] * inv + 127) / 255);
     } else {
         // COVERAGE: source colour is straight (not premultiplied).
+        if (aeff <= 0) return;
         d[0] = hwcfast::clamp_u8((sr * aeff + d[0] * inv + 127) / 255);
         d[1] = hwcfast::clamp_u8((sg * aeff + d[1] * inv + 127) / 255);
         d[2] = hwcfast::clamp_u8((sb * aeff + d[2] * inv + 127) / 255);
@@ -1269,9 +1281,14 @@ int32_t hwc_set_color_mode(hwc2_device_t* device, hwc2_display_t display, int32_
 int32_t hwc_set_color_transform(hwc2_device_t* device, hwc2_display_t display, const float* matrix,
                                 int32_t hint) {
     std::lock_guard<std::mutex> lk(toDevice(device)->mutex);
-    if (!getDisplay(toDevice(device), display)) return HWC2_ERROR_BAD_DISPLAY;
+    Display* d = getDisplay(toDevice(device), display);
+    if (!d) return HWC2_ERROR_BAD_DISPLAY;
     (void)matrix;
-    (void)hint;
+    const bool active = (hint != HAL_COLOR_TRANSFORM_IDENTITY);
+    if (d->has_color_transform != active) {
+        d->has_color_transform = active;
+        d->state_changed = true;
+    }
     return HWC2_ERROR_NONE;
 }
 
@@ -1314,9 +1331,14 @@ int32_t hwc_register_callback(hwc2_device_t* device, int32_t descriptor,
             case HWC2_CALLBACK_HOTPLUG:
                 dev->hotplug_data = callbackData;
                 dev->hotplug_fn = pointer;
-                if (pointer && !dev->hotplug_announced) {
+                if (pointer) {
+                    // Always announce CONNECTED when a hotplug callback is
+                    // registered so a restarted SurfaceFlinger sees the primary
+                    // display immediately.
                     dev->hotplug_announced = true;
                     start_hotplug = true;
+                } else {
+                    dev->hotplug_announced = false;
                 }
                 break;
             case HWC2_CALLBACK_REFRESH:
@@ -1402,8 +1424,11 @@ int32_t hwc_validate_display(hwc2_device_t* device, hwc2_display_t display, uint
     // exactly.  SurfaceFlinger's requested composition type is only a hint
     // (CLIENT is overridden to DEVICE when everything is composable; this is
     // what keeps SwiftShader out of the normal path).
-    bool all_device = true;
-    std::string first_fail;
+    bool all_device = !d->has_color_transform;
+    std::string first_fail = d->has_color_transform ? "display color transform" : "";
+    if (d->has_color_transform) {
+        ++dev->fallback_counts["display color transform"];
+    }
     for (Layer* l : ordered) {
         const bool is_solid = (l->composition == HWC2_COMPOSITION_SOLID_COLOR);
         const bool known_type =
@@ -1537,13 +1562,12 @@ int32_t hwc_set_client_target(hwc2_device_t* device, hwc2_display_t display, buf
     HwcDevice* dev = toDevice(device);
     std::lock_guard<std::mutex> lk(dev->mutex);
     Display* d = getDisplay(dev, display);
-    if (!d) {
-        if (acquireFence >= 0) ::close(acquireFence);
-        return HWC2_ERROR_BAD_DISPLAY;
-    }
+    if (!d) return HWC2_ERROR_BAD_DISPLAY;
     if (d->client_fence >= 0) ::close(d->client_fence);
     d->client_target = target;
-    d->client_fence = acquireFence;
+    // Per HWC2, the caller retains ownership of acquireFence; dup it so we can
+    // safely wait on and close our own fd in presentDisplay.
+    d->client_fence = dupFence(acquireFence);
     d->client_damage.clear();
     for (uint32_t i = 0; i < damage.numRects && damage.rects; ++i)
         d->client_damage.push_back(damage.rects[i]);
@@ -1603,17 +1627,24 @@ int32_t hwc_present_display(hwc2_device_t* device, hwc2_display_t display,
     // target buffer (RGBA8888, stride = align(W, 2)).  Convert it directly.
     ++dev->frames_client;
     if (!d->client_target) {
+        d->force_full_frame = true;
+        d->state_changed = true;
         return HWC2_ERROR_NONE;
     }
     HandleInfo hi;
     if (!getHandleInfo(d->client_target, &hi)) {
         LOGE("present: invalid client target handle");
+        d->force_full_frame = true;
+        d->state_changed = true;
         return HWC2_ERROR_NONE;
     }
     const int stride_px = (W + 1) & ~1;
-    const size_t need = static_cast<size_t>((H + 1) & ~1) * stride_px * 4 + 4;
-    if (static_cast<size_t>(hi.size) < need) {
-        LOGE("present: client target too small (%d < %zu)", hi.size, need);
+    const uint64_t need = static_cast<uint64_t>((H + 1) & ~1) * static_cast<uint64_t>(stride_px) * 4ull;
+    if (hi.offset < 0 || static_cast<uint64_t>(hi.offset) + need > static_cast<uint64_t>(hi.size)) {
+        LOGE("present: client target too small (offset=%d size=%d need=%llu)", hi.offset, hi.size,
+             static_cast<unsigned long long>(need));
+        d->force_full_frame = true;
+        d->state_changed = true;
         return HWC2_ERROR_NONE;
     }
     int bx = 0, by = 0, bw = W, bh = H;
@@ -1647,6 +1678,8 @@ int32_t hwc_present_display(hwc2_device_t* device, hwc2_display_t display,
     void* map = ::mmap(nullptr, static_cast<size_t>(hi.size), PROT_READ, MAP_SHARED, hi.fd, 0);
     if (map == MAP_FAILED) {
         LOGE("present: mmap client target failed: %s", std::strerror(errno));
+        d->force_full_frame = true;
+        d->state_changed = true;
         return HWC2_ERROR_NONE;
     }
     const uint8_t* base = static_cast<const uint8_t*>(map) + hi.offset;
@@ -1655,6 +1688,9 @@ int32_t hwc_present_display(hwc2_device_t* device, hwc2_display_t display,
         ++dev->seq_published;
         if (bx == 0 && by == 0 && bw == W && bh == H) ++dev->frames_full_convert;
         else ++dev->frames_dirty_convert;
+    } else if (full_frame) {
+        d->force_full_frame = true;
+        d->state_changed = true;
     }
     ::munmap(map, static_cast<size_t>(hi.size));
     return HWC2_ERROR_NONE;
@@ -1696,11 +1732,11 @@ int32_t hwc_set_layer_buffer(hwc2_device_t* device, hwc2_display_t display, hwc2
     std::lock_guard<std::mutex> lk(dev->mutex);
     Layer* l = findLayer(dev, display, layer);
     if (!l) {
-        if (acquireFence >= 0) ::close(acquireFence);
         return getDisplay(dev, display) ? HWC2_ERROR_BAD_LAYER : HWC2_ERROR_BAD_DISPLAY;
     }
     if (l->acquire_fence >= 0) ::close(l->acquire_fence);
-    l->acquire_fence = acquireFence;
+    // Per HWC2, the caller retains ownership of acquireFence.
+    l->acquire_fence = dupFence(acquireFence);
     // A new buffer with the same geometry is a normal content update: it does
     // not force full-frame damage (setLayerSurfaceDamage drives that).  We do
     // keep the handle even for CLIENT-requested layers because validateDisplay
@@ -1800,7 +1836,8 @@ int32_t hwc_set_output_buffer(hwc2_device_t* device, hwc2_display_t display, buf
                               int32_t releaseFence) {
     HwcDevice* dev = toDevice(device);
     std::lock_guard<std::mutex> lk(dev->mutex);
-    if (releaseFence >= 0) ::close(releaseFence);
+    // Per HWC2, the caller retains ownership of releaseFence.
+    (void)releaseFence;
     if (!getDisplay(dev, display)) return HWC2_ERROR_BAD_DISPLAY;
     (void)buffer;
     return HWC2_ERROR_UNSUPPORTED;  // only valid for virtual displays

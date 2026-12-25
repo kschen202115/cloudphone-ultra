@@ -12,9 +12,12 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <mutex>
+#include <new>
 #include <vector>
 
 #include "audio_tap_protocol.h"
@@ -24,7 +27,8 @@
 namespace {
 
 struct RedroidAudioDevice {
-    audio_hw_device device;
+    audio_hw_device device{};
+    std::mutex sock_mutex;
     int sock_fd = -1;
     sockaddr_un addr{};
     socklen_t addr_len = 0;
@@ -32,14 +36,21 @@ struct RedroidAudioDevice {
 };
 
 struct RedroidStreamOut {
-    audio_stream_out stream;
+    audio_stream_out stream{};
     RedroidAudioDevice* dev = nullptr;
     uint32_t sample_rate = 48000;
     audio_channel_mask_t channel_mask = AUDIO_CHANNEL_OUT_STEREO;
     audio_format_t format = AUDIO_FORMAT_PCM_16_BIT;
     bool standby = true;
+    uint64_t next_write_ns = 0;
     std::vector<uint8_t> pkt_buf;
 };
+
+uint64_t MonotonicNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
 
 void EnsureSocket(RedroidAudioDevice* dev) {
     if (dev->sock_fd >= 0) return;
@@ -86,7 +97,9 @@ int OutSetFormat(audio_stream* s, audio_format_t format) {
 }
 
 int OutStandby(audio_stream* s) {
-    reinterpret_cast<RedroidStreamOut*>(s)->standby = true;
+    auto* out = reinterpret_cast<RedroidStreamOut*>(s);
+    out->standby = true;
+    out->next_write_ns = 0;
     return 0;
 }
 
@@ -146,26 +159,49 @@ int OutSetVolume(audio_stream_out* s, float left, float right) {
 ssize_t OutWrite(audio_stream_out* s, const void* buffer, size_t bytes) {
     auto* out = reinterpret_cast<RedroidStreamOut*>(s);
     out->standby = false;
+    uint32_t ch = audio_channel_count_from_out_mask(out->channel_mask);
+    if (ch == 0) ch = 2;
     if (out->dev && buffer && bytes > 0 && out->format == AUDIO_FORMAT_PCM_16_BIT) {
+        audiotap::AudioPacketHeader hdr{};
+        hdr.magic = audiotap::kAudioTapMagic;
+        hdr.version = audiotap::kAudioTapVersion;
+        hdr.sample_rate = out->sample_rate;
+        hdr.channels = static_cast<uint16_t>(ch);
+        hdr.format = 1;
+        hdr.payload_bytes = static_cast<uint32_t>(bytes);
+        hdr.seq = out->dev->seq.fetch_add(1, std::memory_order_relaxed) + 1;
+
+        const size_t total = sizeof(hdr) + bytes;
+        if (out->pkt_buf.size() < total) out->pkt_buf.resize(total);
+        memcpy(out->pkt_buf.data(), &hdr, sizeof(hdr));
+        memcpy(out->pkt_buf.data() + sizeof(hdr), buffer, bytes);
+
+        std::lock_guard<std::mutex> lk(out->dev->sock_mutex);
         EnsureSocket(out->dev);
         if (out->dev->sock_fd >= 0) {
-            uint32_t ch = audio_channel_count_from_out_mask(out->channel_mask);
-            if (ch == 0) ch = 2;
-            audiotap::AudioPacketHeader hdr{};
-            hdr.magic = audiotap::kAudioTapMagic;
-            hdr.version = audiotap::kAudioTapVersion;
-            hdr.sample_rate = out->sample_rate;
-            hdr.channels = static_cast<uint16_t>(ch);
-            hdr.format = 1;
-            hdr.payload_bytes = static_cast<uint32_t>(bytes);
-            hdr.seq = out->dev->seq.fetch_add(1, std::memory_order_relaxed) + 1;
-
-            const size_t total = sizeof(hdr) + bytes;
-            if (out->pkt_buf.size() < total) out->pkt_buf.resize(total);
-            memcpy(out->pkt_buf.data(), &hdr, sizeof(hdr));
-            memcpy(out->pkt_buf.data() + sizeof(hdr), buffer, bytes);
             sendto(out->dev->sock_fd, out->pkt_buf.data(), total, MSG_DONTWAIT,
                    reinterpret_cast<const sockaddr*>(&out->dev->addr), out->dev->addr_len);
+        }
+    }
+    // Pace writes to real-time playback duration so AudioFlinger does not
+    // drain buffers at CPU speed.
+    const size_t frame_bytes = static_cast<size_t>(ch) * sizeof(int16_t);
+    if (out->sample_rate > 0 && frame_bytes > 0 && bytes > 0) {
+        const uint64_t frames = bytes / frame_bytes;
+        const uint64_t dur_ns = (frames * 1000000000ull) / out->sample_rate;
+        const uint64_t now = MonotonicNs();
+        if (out->next_write_ns == 0 || now > out->next_write_ns + 100000000ull) {
+            out->next_write_ns = now + dur_ns;
+        } else {
+            out->next_write_ns += dur_ns;
+        }
+        if (out->next_write_ns > now) {
+            const uint64_t sleep_ns = out->next_write_ns - now;
+            timespec req{
+                static_cast<time_t>(sleep_ns / 1000000000ull),
+                static_cast<long>(sleep_ns % 1000000000ull),
+            };
+            nanosleep(&req, nullptr);
         }
     }
     return static_cast<ssize_t>(bytes);
@@ -187,7 +223,7 @@ int DevClose(hw_device_t* dev) {
     auto* adev = reinterpret_cast<RedroidAudioDevice*>(dev);
     if (adev) {
         if (adev->sock_fd >= 0) close(adev->sock_fd);
-        free(adev);
+        delete adev;
     }
     return 0;
 }
@@ -266,15 +302,6 @@ int DevOpenOutputStream(audio_hw_device* dev, audio_io_handle_t handle, audio_de
     auto* adev = reinterpret_cast<RedroidAudioDevice*>(dev);
     auto* out = new RedroidStreamOut();
     out->dev = adev;
-    if (config) {
-        if (config->sample_rate > 0) out->sample_rate = config->sample_rate;
-        if (config->channel_mask != 0) out->channel_mask = config->channel_mask;
-        if (config->format != AUDIO_FORMAT_DEFAULT) out->format = config->format;
-        config->sample_rate = out->sample_rate;
-        config->channel_mask = out->channel_mask;
-        config->format = out->format;
-        config->frame_size = audio_stream_out_frame_size(&out->stream);
-    }
     out->stream.common.get_sample_rate = OutGetSampleRate;
     out->stream.common.set_sample_rate = OutSetSampleRate;
     out->stream.common.get_buffer_size = OutGetBufferSize;
@@ -294,6 +321,15 @@ int DevOpenOutputStream(audio_hw_device* dev, audio_io_handle_t handle, audio_de
     out->stream.write = OutWrite;
     out->stream.get_render_position = OutGetRenderPosition;
     out->stream.get_next_write_timestamp = OutGetNextWriteTimestamp;
+    if (config) {
+        if (config->sample_rate > 0) out->sample_rate = config->sample_rate;
+        if (config->channel_mask != 0) out->channel_mask = config->channel_mask;
+        if (config->format != AUDIO_FORMAT_DEFAULT) out->format = config->format;
+        config->sample_rate = out->sample_rate;
+        config->channel_mask = out->channel_mask;
+        config->format = out->format;
+        config->frame_size = audio_stream_out_frame_size(&out->stream);
+    }
     *stream_out = &out->stream;
     ALOGI("opened output stream: rate=%u ch_mask=0x%x fmt=0x%x", out->sample_rate, out->channel_mask, out->format);
     return 0;
@@ -306,7 +342,7 @@ void DevCloseOutputStream(audio_hw_device* dev, audio_stream_out* stream_out) {
 
 int ModuleOpen(const hw_module_t* module, const char* name, hw_device_t** device) {
     if (strcmp(name, AUDIO_HARDWARE_INTERFACE) != 0) return -EINVAL;
-    auto* adev = static_cast<RedroidAudioDevice*>(calloc(1, sizeof(RedroidAudioDevice)));
+    auto* adev = new (std::nothrow) RedroidAudioDevice();
     if (!adev) return -ENOMEM;
     adev->device.common.tag = HARDWARE_DEVICE_TAG;
     adev->device.common.version = AUDIO_DEVICE_API_VERSION_2_0;
