@@ -76,8 +76,20 @@ void queryNativeWindowSize(EGLNativeWindowType win, uint32_t& w, uint32_t& h) {
     h = 1280;
     if (!win) return;
     using GetDimFn = int32_t (*)(void*);
-    static auto fn_w = reinterpret_cast<GetDimFn>(::dlsym(RTLD_DEFAULT, "ANativeWindow_getWidth"));
-    static auto fn_h = reinterpret_cast<GetDimFn>(::dlsym(RTLD_DEFAULT, "ANativeWindow_getHeight"));
+    static auto fn_w = []() -> GetDimFn {
+        if (void* p = ::dlsym(RTLD_DEFAULT, "ANativeWindow_getWidth")) return reinterpret_cast<GetDimFn>(p);
+        if (void* lib = ::dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL)) {
+            if (void* p = ::dlsym(lib, "ANativeWindow_getWidth")) return reinterpret_cast<GetDimFn>(p);
+        }
+        return nullptr;
+    }();
+    static auto fn_h = []() -> GetDimFn {
+        if (void* p = ::dlsym(RTLD_DEFAULT, "ANativeWindow_getHeight")) return reinterpret_cast<GetDimFn>(p);
+        if (void* lib = ::dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL)) {
+            if (void* p = ::dlsym(lib, "ANativeWindow_getHeight")) return reinterpret_cast<GetDimFn>(p);
+        }
+        return nullptr;
+    }();
     if (fn_w && fn_h) {
         int32_t nw = fn_w(reinterpret_cast<void*>(win));
         int32_t nh = fn_h(reinterpret_cast<void*>(win));

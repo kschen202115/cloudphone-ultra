@@ -1004,9 +1004,16 @@ GL_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void* data, GL
     auto* ctx = gles::getCurrentContext();
     if (!ctx || size < 0) return;
     uint32_t bound_id = 0;
-    if (target == GL_ARRAY_BUFFER) bound_id = ctx->array_buffer;
-    else if (target == GL_ELEMENT_ARRAY_BUFFER) bound_id = ctx->activeVao().element_array_buffer;
-    else if (target == GL_UNIFORM_BUFFER) bound_id = ctx->uniform_buffer;
+    switch (target) {
+        case GL_ARRAY_BUFFER: bound_id = ctx->array_buffer; break;
+        case GL_ELEMENT_ARRAY_BUFFER: bound_id = ctx->activeVao().element_array_buffer; break;
+        case GL_UNIFORM_BUFFER: bound_id = ctx->uniform_buffer; break;
+        case GL_COPY_READ_BUFFER: bound_id = ctx->copy_read_buffer; break;
+        case GL_COPY_WRITE_BUFFER: bound_id = ctx->copy_write_buffer; break;
+        case GL_PIXEL_UNPACK_BUFFER: bound_id = ctx->pixel_unpack_buffer; break;
+        case GL_PIXEL_PACK_BUFFER: bound_id = ctx->pixel_pack_buffer; break;
+        default: break;
+    }
     if (bound_id) {
         std::lock_guard<std::mutex> lk(ctx->share->mu);
         auto& bo = ctx->share->buffers[bound_id];

@@ -197,8 +197,20 @@ inline std::vector<std::string> tokenize(const std::string& src) {
     return toks;
 }
 
-inline std::unordered_map<std::string, int> parseIntDefines(const std::string& src) {
-    std::unordered_map<std::string, int> defs;
+struct PreprocTables {
+    std::unordered_map<std::string, int> int_defs;
+    std::unordered_map<std::string, std::string> token_macros;
+};
+
+inline PreprocTables parsePreprocessorMacros(const std::string& src) {
+    PreprocTables out;
+    std::unordered_map<std::string, std::string> all_defs;
+    // Track simple #if / #ifdef / #ifndef / #else / #endif active state
+    std::vector<std::pair<bool, bool>> stack;  // (parent_active, cur_active)
+    auto isActive = [&]() -> bool {
+        return stack.empty() ? true : (stack.back().first && stack.back().second);
+    };
+
     size_t i = 0;
     const size_t n = src.size();
     while (i < n) {
@@ -206,21 +218,74 @@ inline std::unordered_map<std::string, int> parseIntDefines(const std::string& s
         if (eol == std::string::npos) eol = n;
         std::string line = src.substr(i, eol - i);
         i = eol + 1;
-        size_t p = line.find("#define");
-        if (p == std::string::npos) continue;
-        p += 7;
+
+        size_t p = 0;
         while (p < line.size() && std::isspace(static_cast<unsigned char>(line[p]))) ++p;
+        if (p >= line.size() || line[p] != '#') continue;
+        ++p;
+        while (p < line.size() && std::isspace(static_cast<unsigned char>(line[p]))) ++p;
+        size_t ds = p;
+        while (p < line.size() && (std::isalnum(static_cast<unsigned char>(line[p])) || line[p] == '_')) ++p;
+        std::string dir = line.substr(ds, p - ds);
+        while (p < line.size() && std::isspace(static_cast<unsigned char>(line[p]))) ++p;
+
+        if (dir == "ifdef" || dir == "ifndef" || dir == "if") {
+            bool parent = isActive();
+            bool cond = true;
+            if (parent) {
+                size_t ns = p;
+                while (p < line.size() && (std::isalnum(static_cast<unsigned char>(line[p])) || line[p] == '_')) ++p;
+                std::string tok = line.substr(ns, p - ns);
+                if (dir == "ifdef") {
+                    cond = (all_defs.find(tok) != all_defs.end());
+                } else if (dir == "ifndef") {
+                    cond = (all_defs.find(tok) == all_defs.end());
+                } else {
+                    if (!tok.empty() && std::isdigit(static_cast<unsigned char>(tok[0]))) {
+                        cond = (std::atoi(tok.c_str()) != 0);
+                    } else if (!tok.empty()) {
+                        auto it = all_defs.find(tok);
+                        if (it != all_defs.end() && !it->second.empty() &&
+                            std::isdigit(static_cast<unsigned char>(it->second[0]))) {
+                            cond = (std::atoi(it->second.c_str()) != 0);
+                        }
+                    }
+                }
+            }
+            stack.push_back({parent, cond});
+            continue;
+        }
+        if (dir == "else") {
+            if (!stack.empty()) stack.back().second = !stack.back().second;
+            continue;
+        }
+        if (dir == "endif") {
+            if (!stack.empty()) stack.pop_back();
+            continue;
+        }
+        if (dir != "define" || !isActive()) continue;
+
         size_t ns = p;
         while (p < line.size() && (std::isalnum(static_cast<unsigned char>(line[p])) || line[p] == '_')) ++p;
         if (p == ns) continue;
         std::string name = line.substr(ns, p - ns);
+        // Skip function-like macros: #define FOO(x) ...
+        if (p < line.size() && line[p] == '(') continue;
         while (p < line.size() && std::isspace(static_cast<unsigned char>(line[p]))) ++p;
-        if (p < line.size() && std::isdigit(static_cast<unsigned char>(line[p]))) {
-            int val = std::atoi(line.c_str() + p);
-            if (val > 0 && val <= 4096) defs[name] = val;
+        size_t vs = p;
+        size_t ve = line.size();
+        while (ve > vs && std::isspace(static_cast<unsigned char>(line[ve - 1]))) --ve;
+        std::string val = line.substr(vs, ve - vs);
+        all_defs[name] = val;
+
+        if (!val.empty() && std::isdigit(static_cast<unsigned char>(val[0]))) {
+            int iv = std::atoi(val.c_str());
+            if (iv > 0 && iv <= 4096) out.int_defs[name] = iv;
+        } else if (val == "in" || val == "attribute" || val == "out" || val == "uniform") {
+            out.token_macros[name] = val;
         }
     }
-    return defs;
+    return out;
 }
 
 inline bool isQualifier(const std::string& t) {
@@ -286,8 +351,15 @@ inline int parseArrayDim(const std::vector<std::string>& toks, size_t& idx,
 inline ShaderDecls parseShaderDecls(const std::string& raw_src, bool is_vertex) {
     ShaderDecls out;
     std::string clean = stripComments(raw_src);
-    auto defs = parseIntDefines(clean);
+    auto pre = parsePreprocessorMacros(clean);
+    const auto& defs = pre.int_defs;
     auto toks = tokenize(clean);
+    if (!pre.token_macros.empty()) {
+        for (auto& tk : toks) {
+            auto it = pre.token_macros.find(tk);
+            if (it != pre.token_macros.end()) tk = it->second;
+        }
+    }
     const size_t n = toks.size();
     int brace_depth = 0;
 
