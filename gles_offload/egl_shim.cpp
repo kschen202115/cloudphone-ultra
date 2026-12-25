@@ -70,32 +70,63 @@ Fn resolveStock(const char* sym) {
     return nullptr;
 }
 
-// Query ANativeWindow dimensions without adding DT_NEEDED on libandroid.so
+struct MinNativeWindow {
+    uint32_t magic;
+    uint32_t version;
+    void* reserved[4];
+    void (*incRef)(void*);
+    void (*decRef)(void*);
+    uint32_t flags;
+    int minSwapInterval;
+    int maxSwapInterval;
+    float xdpi;
+    float ydpi;
+    intptr_t oem[4];
+    int (*setSwapInterval)(void*, int);
+    int (*dequeueBuffer_DEPRECATED)(void*, void**);
+    int (*lockBuffer_DEPRECATED)(void*, void*);
+    int (*queueBuffer_DEPRECATED)(void*, void*);
+    int (*query)(const void*, int, int*);
+    int (*perform)(void*, int, ...);
+};
+
+constexpr uint32_t kNativeWindowMagic = 0x5f77696eu;  // ANDROID_NATIVE_MAKE_CONSTANT('_','w','i','n')
+
+// Query real ANativeWindow dimensions via ANativeWindow::query vtable (works inside
+// Android 12 vendor linker namespace where dlopen("libandroid.so") is blocked).
 void queryNativeWindowSize(EGLNativeWindowType win, uint32_t& w, uint32_t& h) {
     w = 720;
     h = 1280;
     if (!win) return;
+
+    auto* nw = reinterpret_cast<const MinNativeWindow*>(win);
+    if (nw->magic == kNativeWindowMagic && nw->query) {
+        int nw_w = 0, nw_h = 0;
+        // NATIVE_WINDOW_WIDTH = 0, NATIVE_WINDOW_HEIGHT = 1
+        if (nw->query(nw, 0, &nw_w) == 0 && nw->query(nw, 1, &nw_h) == 0 &&
+            nw_w > 0 && nw_h > 0 && nw_w <= 8192 && nw_h <= 8192) {
+            w = static_cast<uint32_t>(nw_w);
+            h = static_cast<uint32_t>(nw_h);
+            return;
+        }
+        // Fallback: NATIVE_WINDOW_DEFAULT_WIDTH = 6, NATIVE_WINDOW_DEFAULT_HEIGHT = 7
+        if (nw->query(nw, 6, &nw_w) == 0 && nw->query(nw, 7, &nw_h) == 0 &&
+            nw_w > 0 && nw_h > 0 && nw_w <= 8192 && nw_h <= 8192) {
+            w = static_cast<uint32_t>(nw_w);
+            h = static_cast<uint32_t>(nw_h);
+            return;
+        }
+    }
+
     using GetDimFn = int32_t (*)(void*);
-    static auto fn_w = []() -> GetDimFn {
-        if (void* p = ::dlsym(RTLD_DEFAULT, "ANativeWindow_getWidth")) return reinterpret_cast<GetDimFn>(p);
-        if (void* lib = ::dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL)) {
-            if (void* p = ::dlsym(lib, "ANativeWindow_getWidth")) return reinterpret_cast<GetDimFn>(p);
-        }
-        return nullptr;
-    }();
-    static auto fn_h = []() -> GetDimFn {
-        if (void* p = ::dlsym(RTLD_DEFAULT, "ANativeWindow_getHeight")) return reinterpret_cast<GetDimFn>(p);
-        if (void* lib = ::dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL)) {
-            if (void* p = ::dlsym(lib, "ANativeWindow_getHeight")) return reinterpret_cast<GetDimFn>(p);
-        }
-        return nullptr;
-    }();
+    static auto fn_w = reinterpret_cast<GetDimFn>(::dlsym(RTLD_DEFAULT, "ANativeWindow_getWidth"));
+    static auto fn_h = reinterpret_cast<GetDimFn>(::dlsym(RTLD_DEFAULT, "ANativeWindow_getHeight"));
     if (fn_w && fn_h) {
-        int32_t nw = fn_w(reinterpret_cast<void*>(win));
-        int32_t nh = fn_h(reinterpret_cast<void*>(win));
-        if (nw > 0 && nh > 0 && nw <= 8192 && nh <= 8192) {
-            w = static_cast<uint32_t>(nw);
-            h = static_cast<uint32_t>(nh);
+        int32_t nw_w = fn_w(reinterpret_cast<void*>(win));
+        int32_t nw_h = fn_h(reinterpret_cast<void*>(win));
+        if (nw_w > 0 && nw_h > 0 && nw_w <= 8192 && nw_h <= 8192) {
+            w = static_cast<uint32_t>(nw_w);
+            h = static_cast<uint32_t>(nw_h);
         }
     }
 }
@@ -319,25 +350,6 @@ EGL_EXPORT EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
         if (s == EGL_NO_SURFACE && win) {
             // If Android libEGL pre-connected NATIVE_WINDOW_API_EGL (1), disconnect once and retry
             // so ANGLE's Vulkan surface can connect cleanly.
-            struct MinNativeWindow {
-                uint32_t magic;
-                uint32_t version;
-                void* reserved[4];
-                void (*incRef)(void*);
-                void (*decRef)(void*);
-                uint32_t flags;
-                int minSwapInterval;
-                int maxSwapInterval;
-                float xdpi;
-                float ydpi;
-                intptr_t oem[4];
-                int (*setSwapInterval)(void*, int);
-                int (*dequeueBuffer_DEPRECATED)(void*, void**);
-                int (*lockBuffer_DEPRECATED)(void*, void*);
-                int (*queueBuffer_DEPRECATED)(void*, void*);
-                int (*query)(const void*, int, int*);
-                int (*perform)(void*, int, ...);
-            };
             auto* nw = reinterpret_cast<MinNativeWindow*>(win);
             if (nw->perform) {
                 nw->perform(nw, 14 /* NATIVE_WINDOW_API_DISCONNECT */, 1 /* NATIVE_WINDOW_API_EGL */);

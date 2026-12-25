@@ -370,6 +370,7 @@
     }
 
     let W = CONFIG.W, H = CONFIG.H;
+    let displayW = CONFIG.W, displayH = CONFIG.H;
     let rotation = Number(localStorage.getItem("cloudphone_rotation")) || 0;
     if (![0, 90, 180, 270].includes(rotation)) rotation = 0;
 
@@ -896,6 +897,11 @@
         this.curDrawFbo = 0;
         this.curReadFbo = 0;
         this.curVaoId = 0;
+        this.activeTexUnit = 0;
+        this.boundTex2d = new Map();
+        this.texMeta = new Map();
+        this.unpackAlignment = 4;
+        this.unpackRowLength = 0;
         this.boundBufs = new Map();
         this.vaoEbo = new Map();
         this.uboSlotIds = new Map();
@@ -903,6 +909,46 @@
         this.scratchIbo = gl.createBuffer();
         this.decoder = new TextDecoder();
         this.stats = { bs: 0, shOk: 0, shErr: 0, prOk: 0, prErr: 0, draws: 0, dOk: 0, dFbo0: 0, nBlit: 0, nClr0: 0, uOk: 0, uTot: 0, unk: 0, lastErr: "", glErr: 0, errOps: [] };
+      }
+
+      getTexMeta(id) {
+        let m = this.texMeta.get(id);
+        if (!m) {
+          m = { r8: false, w: 0, h: 0, swz: [0x1903, 0, 0, 1], r8Data: null, r8HasData: false };
+          this.texMeta.set(id, m);
+        }
+        return m;
+      }
+
+      expandR8ToRgba(src, w, h, align, rowLen, swz) {
+        const out = new Uint8Array(w * h * 4);
+        const rowPx = rowLen > 0 ? rowLen : w;
+        const a = align > 0 ? align : 4;
+        const stride = (rowPx + a - 1) & ~(a - 1);
+        const mapCh = (sw, v) => (sw === 0x1903 ? v : (sw === 1 ? 255 : 0));
+        for (let y = 0; y < h; y++) {
+          const sRow = y * stride;
+          const dRow = y * w * 4;
+          for (let x = 0; x < w; x++) {
+            const v = (sRow + x < src.length) ? src[sRow + x] : 0;
+            const o = dRow + x * 4;
+            out[o] = mapCh(swz[0], v);
+            out[o + 1] = mapCh(swz[1], v);
+            out[o + 2] = mapCh(swz[2], v);
+            out[o + 3] = mapCh(swz[3], v);
+          }
+        }
+        return out;
+      }
+
+      uploadSwizzledR8(gl, target, level, xo, yo, w, h, rgba) {
+        const prevAlign = this.unpackAlignment;
+        const prevRow = this.unpackRowLength;
+        if (prevAlign !== 4) gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        if (prevRow !== 0) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        gl.texSubImage2D(target, level, xo, yo, w, h, 0x1908, 0x1401, rgba);
+        if (prevAlign !== 4) gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlign);
+        if (prevRow !== 0) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, prevRow);
       }
 
       getUniformLoc(loc) {
@@ -1261,18 +1307,109 @@
             }
             case 89: { const s = slice(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.scratchIbo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, s, gl.STREAM_DRAW); break; }
             case 100: { const n = u32(); for (let i = 0; i < n; i++) this.textures.set(u32(), gl.createTexture()); break; }
-            case 101: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), t = this.textures.get(id); if (t) { gl.deleteTexture(t); this.textures.delete(id); } } break; }
-            case 102: { gl.activeTexture(u32()); break; }
-            case 103: { const t = u32(), id = u32(); gl.bindTexture(t, id ? (this.textures.get(id) || null) : null); break; }
-            case 104: { const t = u32(), lv = i32(), inf = i32(), w = i32(), h = i32(), brd = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, b.pboOff); else gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, typedViewForGlType(ty, b.data)); break; }
-            case 105: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob(); if (b.mode === 2) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, b.pboOff); else if (b.data) gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, typedViewForGlType(ty, b.data)); break; }
-            case 106: { gl.texStorage2D(u32(), i32(), u32(), i32(), i32()); break; }
+            case 101: { const n = u32(); for (let i = 0; i < n; i++) { const id = u32(), t = this.textures.get(id); if (t) { gl.deleteTexture(t); this.textures.delete(id); } this.texMeta.delete(id); } break; }
+            case 102: { const u = u32(); this.activeTexUnit = (u >= 0x84C0) ? (u - 0x84C0) : 0; gl.activeTexture(u); break; }
+            case 103: { const t = u32(), id = u32(); if (t === 0x0DE1) this.boundTex2d.set(this.activeTexUnit, id); gl.bindTexture(t, id ? (this.textures.get(id) || null) : null); break; }
+            case 104: {
+              const t = u32(), lv = i32(), inf = i32(), w = i32(), h = i32(), brd = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob();
+              if (t === 0x0DE1 && inf === 0x8229 && b.mode !== 2) {
+                const tid = this.boundTex2d.get(this.activeTexUnit) || 0;
+                const m = tid ? this.getTexMeta(tid) : null;
+                if (m && lv === 0) { m.r8 = true; m.w = w; m.h = h; m.r8Data = new Uint8Array(w * h); m.r8HasData = !!b.data; }
+                let rgba = null;
+                if (b.data) {
+                  if (m && lv === 0) {
+                    const rowPx = this.unpackRowLength > 0 ? this.unpackRowLength : w;
+                    const a = this.unpackAlignment > 0 ? this.unpackAlignment : 4;
+                    const st = (rowPx + a - 1) & ~(a - 1);
+                    for (let y = 0; y < h; y++) m.r8Data.set(b.data.subarray(y * st, y * st + w), y * w);
+                  }
+                  rgba = this.expandR8ToRgba(b.data, w, h, this.unpackAlignment, this.unpackRowLength, m ? m.swz : [0x1903, 0, 0, 1]);
+                }
+                const prevA = this.unpackAlignment, prevR = this.unpackRowLength;
+                if (prevA !== 4) gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+                if (prevR !== 0) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+                gl.texImage2D(t, lv, 0x8058, w, h, brd, 0x1908, 0x1401, rgba);
+                if (prevA !== 4) gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevA);
+                if (prevR !== 0) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, prevR);
+              } else if (b.mode === 2) {
+                gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, b.pboOff);
+              } else {
+                gl.texImage2D(t, lv, inf, w, h, brd, fmt, ty, typedViewForGlType(ty, b.data));
+              }
+              break;
+            }
+            case 105: {
+              const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), ty = u32(), b = readMaybeBlob();
+              const tid = (t === 0x0DE1) ? (this.boundTex2d.get(this.activeTexUnit) || 0) : 0;
+              const m = tid ? this.texMeta.get(tid) : null;
+              if (t === 0x0DE1 && fmt === 0x1903 && m && m.r8 && b.mode !== 2 && b.data) {
+                if (lv === 0 && m.r8Data && xo >= 0 && yo >= 0 && xo + w <= m.w && yo + h <= m.h) {
+                  const rowPx = this.unpackRowLength > 0 ? this.unpackRowLength : w;
+                  const a = this.unpackAlignment > 0 ? this.unpackAlignment : 4;
+                  const st = (rowPx + a - 1) & ~(a - 1);
+                  for (let y = 0; y < h; y++) {
+                    m.r8Data.set(b.data.subarray(y * st, y * st + w), (yo + y) * m.w + xo);
+                  }
+                  m.r8HasData = true;
+                }
+                const rgba = this.expandR8ToRgba(b.data, w, h, this.unpackAlignment, this.unpackRowLength, m.swz);
+                this.uploadSwizzledR8(gl, t, lv, xo, yo, w, h, rgba);
+              } else if (b.mode === 2) {
+                gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, b.pboOff);
+              } else if (b.data) {
+                gl.texSubImage2D(t, lv, xo, yo, w, h, fmt, ty, typedViewForGlType(ty, b.data));
+              }
+              break;
+            }
+            case 106: {
+              const t = u32(), lv = i32(), inf = u32(), w = i32(), h = i32();
+              if (t === 0x0DE1 && inf === 0x8229) {
+                const tid = this.boundTex2d.get(this.activeTexUnit) || 0;
+                if (tid) {
+                  const m = this.getTexMeta(tid);
+                  m.r8 = true; m.w = w; m.h = h;
+                  m.r8Data = new Uint8Array(w * h);
+                  m.r8HasData = false;
+                }
+                gl.texStorage2D(t, lv, 0x8058, w, h);
+              } else {
+                gl.texStorage2D(t, lv, inf, w, h);
+              }
+              break;
+            }
             case 107: { const t = u32(), lv = i32(), inf = u32(), w = i32(), h = i32(), brd = i32(), s = slice(); gl.compressedTexImage2D(t, lv, inf, w, h, brd, s); break; }
             case 108: { const t = u32(), lv = i32(), xo = i32(), yo = i32(), w = i32(), h = i32(), fmt = u32(), s = slice(); gl.compressedTexSubImage2D(t, lv, xo, yo, w, h, fmt, s); break; }
-            case 112: { const t = u32(), pn = u32(), v = i32(); if (pn !== 0x8A48 && (pn < 0x8E42 || pn > 0x8E45)) gl.texParameteri(t, pn, v); break; }
+            case 112: {
+              const t = u32(), pn = u32(), v = i32();
+              if (pn >= 0x8E42 && pn <= 0x8E45) {
+                if (t === 0x0DE1) {
+                  const tid = this.boundTex2d.get(this.activeTexUnit) || 0;
+                  if (tid) {
+                    const m = this.getTexMeta(tid);
+                    const chIdx = pn - 0x8E42;
+                    const changed = m.swz[chIdx] !== v;
+                    m.swz[chIdx] = v;
+                    if (changed && m.r8 && m.r8HasData && m.r8Data && m.w > 0 && m.h > 0) {
+                      const rgba = this.expandR8ToRgba(m.r8Data, m.w, m.h, 1, m.w, m.swz);
+                      this.uploadSwizzledR8(gl, t, 0, 0, 0, m.w, m.h, rgba);
+                    }
+                  }
+                }
+              } else if (pn !== 0x8A48) {
+                gl.texParameteri(t, pn, v);
+              }
+              break;
+            }
             case 113: { gl.texParameterf(u32(), u32(), f32()); break; }
             case 114: { gl.generateMipmap(u32()); break; }
-            case 115: { gl.pixelStorei(u32(), i32()); break; }
+            case 115: {
+              const pn = u32(), v = i32();
+              if (pn === 0x0CF5) this.unpackAlignment = v;
+              else if (pn === 0x0CF2) this.unpackRowLength = v;
+              gl.pixelStorei(pn, v);
+              break;
+            }
             case 116: { gl.copyTexImage2D(u32(), i32(), u32(), i32(), i32(), i32(), i32(), i32()); break; }
             case 117: { gl.copyTexSubImage2D(u32(), i32(), i32(), i32(), i32(), i32(), i32(), i32()); break; }
             case 118: { const n = u32(); for (let i = 0; i < n; i++) this.samplers.set(u32(), gl.createSampler()); break; }
@@ -1680,6 +1817,7 @@
         const w = j.width || W;
         const h = j.height || H;
         const fps = j.fps || 25;
+        displayW = w; displayH = h;
         W = w; H = h;
         if (specLabelEl) specLabelEl.textContent = `${w}×${h} @ ${fps}fps`;
         updateLayout();
@@ -1976,11 +2114,15 @@
       } else if (rotation === 270) {
         ox = 1 - v;
         oy = u;
+      } else if (W > H && displayW < displayH) {
+        // Upright landscape GLES surface on portrait physical Android display (ROTATION_90)
+        ox = 1 - v;
+        oy = u;
       }
 
-      const x = Math.round(ox * W);
-      const y = Math.round(oy * H);
-      return [Math.max(0, Math.min(W - 1, x)), Math.max(0, Math.min(H - 1, y))];
+      const x = Math.round(ox * displayW);
+      const y = Math.round(oy * displayH);
+      return [Math.max(0, Math.min(displayW - 1, x)), Math.max(0, Math.min(displayH - 1, y))];
     }
 
     function flushMove() {
