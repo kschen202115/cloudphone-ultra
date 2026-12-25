@@ -322,6 +322,7 @@
         <input id="vol-slider" type="range" min="0" max="100" value="100">
         <span id="vol-label">100%</span>
       </div>
+      <div id="gles-diag" style="font-size:11px;color:#8ea0b5;font-family:monospace;text-align:center;">diag: idle</div>
     </div>
   </div>
 
@@ -893,6 +894,7 @@
         this.scratchVbos = new Map();
         this.scratchIbo = gl.createBuffer();
         this.decoder = new TextDecoder();
+        this.stats = { bs: 0, shOk: 0, shErr: 0, prOk: 0, prErr: 0, draws: 0, unk: 0, lastErr: "", glErr: 0 };
       }
 
       getUniformLoc(loc) {
@@ -969,7 +971,15 @@
             case 5: { const w = u32(), h = u32(), seq = u32(); if (this.onSwap) this.onSwap(w, h, seq); break; }
             case 20: { const id = u32(), t = u32(); this.shaders.set(id, gl.createShader(t)); break; }
             case 21: { const id = u32(), s = str(); const sh = this.shaders.get(id); if (sh) gl.shaderSource(sh, s); break; }
-            case 22: { const id = u32(); const sh = this.shaders.get(id); if (sh) gl.compileShader(sh); break; }
+            case 22: {
+              const id = u32(); const sh = this.shaders.get(id);
+              if (sh) {
+                gl.compileShader(sh);
+                if (gl.getShaderParameter(sh, gl.COMPILE_STATUS)) this.stats.shOk++;
+                else { this.stats.shErr++; this.stats.lastErr = (gl.getShaderInfoLog(sh) || "").slice(0, 80); }
+              }
+              break;
+            }
             case 23: { const id = u32(); const sh = this.shaders.get(id); if (sh) { gl.deleteShader(sh); this.shaders.delete(id); } break; }
             case 24: { const id = u32(); this.programs.set(id, gl.createProgram()); break; }
             case 25: { const pid = u32(), sid = u32(); const pr = this.programs.get(pid), sh = this.shaders.get(sid); if (pr && sh) gl.attachShader(pr, sh); break; }
@@ -986,6 +996,8 @@
               for (let i = 0; i < nb; i++) { str(); u32(); }
               if (pr) {
                 gl.linkProgram(pr);
+                if (gl.getProgramParameter(pr, gl.LINK_STATUS)) this.stats.prOk++;
+                else { this.stats.prErr++; this.stats.lastErr = (gl.getProgramInfoLog(pr) || "").slice(0, 80); }
                 const umap = new Map();
                 for (const [nm, loc] of uList) {
                   const glLoc = gl.getUniformLocation(pr, nm);
@@ -1102,12 +1114,13 @@
             case 203: { gl.stencilMaskSeparate(u32(), u32()); break; }
             case 204: { gl.polygonOffset(f32(), f32()); break; }
             case 205: { gl.lineWidth(f32()); break; }
-            case 220: { gl.drawArrays(u32(), i32(), i32()); break; }
-            case 221: { const m = u32(), c = i32(), ty = u32(), off = u32(); u8(); gl.drawElements(m, c, ty, off); break; }
-            case 222: { gl.drawArraysInstanced(u32(), i32(), i32(), i32()); break; }
-            case 223: { const m = u32(), c = i32(), ty = u32(), off = u32(), ic = i32(); u8(); gl.drawElementsInstanced(m, c, ty, off, ic); break; }
+            case 220: { this.stats.draws++; gl.drawArrays(u32(), i32(), i32()); break; }
+            case 221: { this.stats.draws++; const m = u32(), c = i32(), ty = u32(), off = u32(); u8(); gl.drawElements(m, c, ty, off); break; }
+            case 222: { this.stats.draws++; gl.drawArraysInstanced(u32(), i32(), i32(), i32()); break; }
+            case 223: { this.stats.draws++; const m = u32(), c = i32(), ty = u32(), off = u32(), ic = i32(); u8(); gl.drawElementsInstanced(m, c, ty, off, ic); break; }
             case 240: { const k = hashKey(), s = slice(); this.blobs.set(k, new Uint8Array(s)); break; }
             default:
+              this.stats.unk++;
               console.warn("Unknown GLES opcode:", op, "at offset", p - 2);
               return;
           }
@@ -1214,6 +1227,13 @@
       const isGles = performance.now() < glesActiveUntil;
       const prefix = gpuBackend === "webgpu" ? "WebGPU" : "WebGL2";
       setGpuBadge(`${prefix} · ${isGles ? "GLES卸载" : "UI图层"} · ${fpsCounter}fps · ${kb}KB/s`);
+      const diagEl = document.getElementById("gles-diag");
+      if (diagEl && glesExecutor) {
+        const s = glesExecutor.stats;
+        const e = glesExecutor.gl.getError();
+        if (e) s.glErr = e;
+        diagEl.textContent = `bs:${s.bs} sh:${s.shOk}/${s.shErr}err pr:${s.prOk}/${s.prErr}err tex:${glesExecutor.textures.size} buf:${glesExecutor.buffers.size} dr:${s.draws} unk:${s.unk} glErr:${s.glErr} ${s.lastErr}`;
+      }
       fpsCounter = 0;
       bytesCounter = 0;
     }, 1000);
@@ -1466,6 +1486,7 @@
             const rawLen = new DataView(full.buffer, full.byteOffset, 4).getUint32(0, true);
             full = lz4Decompress(full.subarray(4), rawLen);
           }
+          if (glesFlags & 8 && glesExecutor) glesExecutor.stats.bs++;
           if (glesExecutor) glesExecutor.executeBatch(full);
         }
       };
