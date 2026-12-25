@@ -535,6 +535,16 @@ EGL_EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface
                                                      EGLContext)>("eglMakeCurrent");
         return fn ? fn(dpy, draw, read, context) : EGL_FALSE;
     }
+    // Always flush the outgoing context's command buffer before unbinding/switching
+    // so shared-context uploads (Unity AsyncUploadManager / worker threads) are
+    // immediately delivered to the browser.
+    if (auto* prev_ctx = gles::getCurrentContext()) {
+        if (!prev_ctx->cmd_buf.empty()) {
+            gles::getTransport().sendCommandBatch(prev_ctx->id, prev_ctx->frame_seq, false,
+                                                  prev_ctx->cmd_buf);
+            prev_ctx->cmd_buf.clear();
+        }
+    }
     if (context == EGL_NO_CONTEXT) {
         gles::setCurrentContext(nullptr);
         tls_egl_ctx = EGL_NO_CONTEXT;

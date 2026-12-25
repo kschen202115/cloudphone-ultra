@@ -512,6 +512,13 @@ GL_EXPORT void glLinkProgram(GLuint program) {
         cw.str(b.name);
         cw.u32(b.block_index);
     }
+    // Immediately flush linked programs so shared EGL contexts (e.g. Unity worker
+    // threads that never call eglSwapBuffers) make programs visible to the main
+    // render thread before glUseProgram().
+    if (!ctx->cmd_buf.empty()) {
+        gles::getTransport().sendCommandBatch(ctx->id, ctx->frame_seq, false, ctx->cmd_buf);
+        ctx->cmd_buf.clear();
+    }
 }
 
 GL_EXPORT void glUseProgram(GLuint program) {
@@ -1919,6 +1926,9 @@ GL_EXPORT void glFinish(void) { glFlush(); }
 GL_EXPORT GLsync glFenceSync(GLenum condition, GLbitfield flags) {
     PASSTHROUGH_RET(GLsync, nullptr, glFenceSync, (GLenum, GLbitfield), condition, flags)
     (void)condition; (void)flags;
+    // Flush shared-context uploads (meshes, EBOs, textures, shaders) before returning
+    // the fence so the main render context never draws against unflushed resources.
+    glFlush();
     return reinterpret_cast<GLsync>(0x4001);
 }
 

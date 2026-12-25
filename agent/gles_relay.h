@@ -45,8 +45,8 @@ namespace gles {
 // -----------------------------------------------------------------------------
 class GlesStateTracker {
 public:
-    static constexpr size_t kMaxContextLogBytes = 96 * 1024 * 1024;  // 96 MiB total cap
-    static constexpr size_t kMaxBulkBlobBytes = 80 * 1024 * 1024;    // reserve 16 MiB for shaders/programs/buffers/FBOs
+    static constexpr size_t kMaxContextLogBytes = 512 * 1024 * 1024;  // 512 MiB total cap
+    static constexpr size_t kMaxBulkBlobBytes = 448 * 1024 * 1024;    // reserve 64 MiB for shaders/programs/buffers/FBOs
 
     // Walk a raw (uncompressed) command stream batch and retain ONLY persistent
     // resource creation/upload commands while dropping transient per-frame
