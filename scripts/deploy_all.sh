@@ -117,6 +117,88 @@ if command -v adb >/dev/null 2>&1; then
   adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
   adb -s 127.0.0.1:5555 wait-for-device >/dev/null 2>&1 || true
   adb -s 127.0.0.1:5555 shell "settings put system pointer_location 0 && settings put system show_touches 0" >/dev/null 2>&1 || true
+
+  if [ "${INSTALL_MICROG_VIA:-1}" = "1" ]; then
+    ADB_DEV="127.0.0.1:5555"
+    APK_DIR="${MICROG_CACHE_DIR:-/tmp/cloudphone-apks}"
+    mkdir -p "${APK_DIR}"
+
+    # 1) microG GmsCore + Companion (从 GitHub Releases 自动拉取，支持缓存复用)
+    MICROG_TAG="${MICROG_TAG:-latest}"
+    if [ "${MICROG_TAG}" = "latest" ]; then
+      MICROG_RELEASE_JSON="$(curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/microg/GmsCore/releases/latest' || true)"
+    else
+      MICROG_RELEASE_JSON="$(curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/microg/GmsCore/releases/tags/${MICROG_TAG}" || true)"
+    fi
+    GMS_URL="$(printf '%s' "${MICROG_RELEASE_JSON}" | grep -Eo 'https://[^"]*/com\.google\.android\.gms-[0-9]+\.apk' | head -n1 || true)"
+    VENDING_URL="$(printf '%s' "${MICROG_RELEASE_JSON}" | grep -Eo 'https://[^"]*/com\.android\.vending-[0-9]+\.apk' | head -n1 || true)"
+
+    if [ -n "${GMS_URL}" ] && [ ! -s "${APK_DIR}/microg-gms.apk" ]; then
+      curl -fsSL --max-time 120 -o "${APK_DIR}/microg-gms.apk" "${GMS_URL}" || true
+    fi
+    if [ -n "${VENDING_URL}" ] && [ ! -s "${APK_DIR}/microg-vending.apk" ]; then
+      curl -fsSL --max-time 120 -o "${APK_DIR}/microg-vending.apk" "${VENDING_URL}" || true
+    fi
+    for apk in "${APK_DIR}/microg-gms.apk" "${APK_DIR}/microg-vending.apk"; do
+      if [ -s "${apk}" ]; then
+        adb -s "${ADB_DEV}" install -r -d "${apk}" >/dev/null 2>&1 || true
+      fi
+    done
+
+    # 2) Via 浏览器 (mark.via)：优先使用 VIA_APK_PATH / 本地缓存，否则使用默认直链
+    VIA_APK="${VIA_APK_PATH:-${APK_DIR}/via.apk}"
+    VIA_URL="${VIA_APK_URL:-https://res.viayoo.com/v1/via-release-cn.apk}"
+    if [ ! -s "${VIA_APK}" ] && [ -n "${VIA_URL}" ]; then
+      curl -fsSL --max-time 120 -o "${VIA_APK}" "${VIA_URL}" || true
+    fi
+    if [ -s "${VIA_APK}" ]; then
+      adb -s "${ADB_DEV}" install -r -d "${VIA_APK}" >/dev/null 2>&1 || true
+    fi
+
+    # 3) 模拟定位软件 (gps-locator / com.gpsupdater.app)：优先复用缓存/本地 APK，否则从 GitHub Releases 自动拉取
+    GPS_LOCATOR_APK="${GPS_LOCATOR_APK_PATH:-${APK_DIR}/gps-locator.apk}"
+    if [ ! -s "${GPS_LOCATOR_APK}" ]; then
+      if [ -n "${GPS_LOCATOR_APK_URL:-}" ]; then
+        curl -fsSL --max-time 120 -o "${GPS_LOCATOR_APK}" "${GPS_LOCATOR_APK_URL}" || true
+      else
+        GPS_LOCATOR_TAG="${GPS_LOCATOR_TAG:-latest}"
+        if [ "${GPS_LOCATOR_TAG}" = "latest" ]; then
+          GPS_LOCATOR_JSON="$(curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/0xfnzero/gps-locator/releases/latest' || true)"
+        else
+          GPS_LOCATOR_JSON="$(curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/0xfnzero/gps-locator/releases/tags/${GPS_LOCATOR_TAG}" || true)"
+        fi
+        GPS_LOCATOR_URL="$(printf '%s' "${GPS_LOCATOR_JSON}" | grep -Eo 'https://[^"]*/gps-locator-[^"]+\.apk' | head -n1 || true)"
+        if [ -n "${GPS_LOCATOR_URL}" ]; then
+          curl -fsSL --max-time 120 -o "${GPS_LOCATOR_APK}" "${GPS_LOCATOR_URL}" || true
+        fi
+      fi
+    fi
+    if [ -s "${GPS_LOCATOR_APK}" ]; then
+      adb -s "${ADB_DEV}" install -r -d "${GPS_LOCATOR_APK}" >/dev/null 2>&1 || true
+    fi
+
+    # 4) 授予基础位置权限与 mock_location（若已安装）
+    for pkg in com.google.android.gms mark.via com.gpsupdater.app; do
+      if adb -s "${ADB_DEV}" shell pm list packages "${pkg}" 2>/dev/null | grep -q "package:${pkg}"; then
+        adb -s "${ADB_DEV}" shell pm grant "${pkg}" android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1 || true
+        adb -s "${ADB_DEV}" shell pm grant "${pkg}" android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1 || true
+      fi
+    done
+    if adb -s "${ADB_DEV}" shell pm list packages com.gpsupdater.app 2>/dev/null | grep -q 'package:com.gpsupdater.app'; then
+      adb -s "${ADB_DEV}" shell appops set com.gpsupdater.app android:mock_location allow >/dev/null 2>&1 || true
+      adb -s "${ADB_DEV}" shell settings put secure mock_location 1 >/dev/null 2>&1 || true
+    fi
+
+    # 5) 设置 Via 为默认浏览器（Android 12 / role + 兼容回退）
+    if adb -s "${ADB_DEV}" shell pm list packages mark.via 2>/dev/null | grep -q 'package:mark.via'; then
+      adb -s "${ADB_DEV}" shell cmd role add-role-holder --user 0 android.app.role.BROWSER mark.via 0 >/dev/null 2>&1 || \
+        adb -s "${ADB_DEV}" shell cmd role add-role-holder android.app.role.BROWSER mark.via >/dev/null 2>&1 || true
+      adb -s "${ADB_DEV}" shell pm set-default-browser mark.via >/dev/null 2>&1 || true
+      echo "default browser check: $(adb -s "${ADB_DEV}" shell cmd role get-role-holders android.app.role.BROWSER 2>/dev/null | tr -d '\r')"
+    else
+      echo "WARN: mark.via not installed; skip setting default browser (set VIA_APK_URL or VIA_APK_PATH to auto-install)" >&2
+    fi
+  fi
 fi
 
 docker ps --format "table {{.Names}}\t{{.Status}}"

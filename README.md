@@ -85,6 +85,8 @@ sudo bash scripts/deploy_all.sh
 ```
 
 > 注意：`deploy/optimize_host.sh` 会自动读取已有的 `deploy/.env` 与 `/etc/cloudphone/agent.env`，并将 `REDROID_WIDTH`/`REDROID_HEIGHT`/`REDROID_DPI`/`REDROID_FPS` 持久化写入 `deploy/.env`，确保后续直接执行 `cd deploy && docker compose up -d --build` 时容器分辨率始终与 Agent 一致。如需变更分辨率，传入新环境变量重新运行 `bash deploy/optimize_host.sh` 并重建 `redroid1` 即可。
+>
+> 一键部署收尾阶段默认（`INSTALL_MICROG_VIA=1`）还会通过 ADB 自动拉取并安装 **microG**（`GmsCore` + `Companion`）、**Via 浏览器**（默认 `https://res.viayoo.com/v1/via-release-cn.apk`，并设为默认浏览器）以及 **模拟定位工具**（`0xfnzero/gps-locator` / `com.gpsupdater.app`，授予位置权限并放行 `mock_location`）；可通过 `VIA_APK_URL`/`VIA_APK_PATH`、`GPS_LOCATOR_APK_URL`/`GPS_LOCATOR_APK_PATH`、`MICROG_CACHE_DIR` 覆盖，或设 `INSTALL_MICROG_VIA=0` 跳过。
 
 ```bash
 # 1) 上传项目到 VPS（本地执行）
