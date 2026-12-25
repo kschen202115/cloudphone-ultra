@@ -474,12 +474,14 @@ public:
             buffered_fn_ = std::move(buffered_fn);
             browser_connected_.store(true, std::memory_order_release);
         }
-        SendBootstrapToBrowser();
+        // Defer bootstrap to GlesRelay::RunLoop() so we NEVER block libdatachannel's IO thread!
+        bootstrap_pending_.store(true, std::memory_order_release);
     }
 
     void DetachBrowserChannel() {
         std::lock_guard<std::mutex> lk(dc_mu_);
         browser_connected_.store(false, std::memory_order_release);
+        bootstrap_pending_.store(false, std::memory_order_release);
         send_fn_ = nullptr;
         buffered_fn_ = nullptr;
     }
@@ -502,7 +504,7 @@ public:
         } else if (hdr.type == kDcTypeFrameAck && body_len == sizeof(GlesFrameAck)) {
             BroadcastToApps(MSG_FRAME_ACK, body, body_len);
         } else if (hdr.type == kDcTypeResyncReq) {
-            SendBootstrapToBrowser();
+            bootstrap_pending_.store(true, std::memory_order_release);
         }
     }
 
@@ -709,6 +711,9 @@ private:
     void RunLoop() {
         std::vector<uint8_t> tmp(64 * 1024);
         while (!stop_.load()) {
+            if (bootstrap_pending_.exchange(false, std::memory_order_acq_rel)) {
+                SendBootstrapToBrowser();
+            }
             std::vector<pollfd> pfds;
             pfds.push_back({listen_fd_, POLLIN, 0});
             {
@@ -785,6 +790,7 @@ private:
     SendFn send_fn_;
     BufferedFn buffered_fn_;
     std::atomic<bool> browser_connected_{false};
+    std::atomic<bool> bootstrap_pending_{false};
     std::atomic<uint32_t> tx_seq_{0};
 
     GlesStateTracker tracker_;
