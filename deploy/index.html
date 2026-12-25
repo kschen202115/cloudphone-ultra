@@ -1837,56 +1837,63 @@
       video.srcObject = null;
 
       // High-speed binary WebSocket (/ws/graphics) for UI layers, GLES commands & touch
-      // (full TCP/TLS line-rate, bypasses TURN/SCTP throttling).
+      // (full TCP/TLS line-rate, bypasses TURN/SCTP throttling), with auto-reconnect.
       const wsProto = location.protocol === "https:" ? "wss" : "ws";
-      const ws = new WebSocket(`${wsProto}://${location.host}/ws/graphics?pass=${encodeURIComponent(turnPassword)}`);
-      ws.binaryType = "arraybuffer";
-      gfxWs = ws;
-      ws.onopen = () => {
+      function openGraphicsWs() {
         if (session !== currentSession) return;
-        setAuthVisible(false);
-        setStatus("已连接（高速图形 + 触控）");
-        if (glesExecutor) {
-          const caps = new Uint8Array(glesExecutor.probeCapsPayload());
-          const msg = new Uint8Array(1 + 64);
-          msg[0] = 4; // kChGlesCaps
-          msg.set(caps.subarray(8, 72), 1);
-          try { ws.send(msg); } catch (e) {}
-        }
-      };
-      ws.onmessage = (ev) => {
-        if (session !== currentSession || !(ev.data instanceof ArrayBuffer)) return;
-        const arr = new Uint8Array(ev.data);
-        if (arr.length < 2) return;
-        bytesCounter += arr.length;
-        const ch = arr[0];
-        if (ch === 1) { // kChLayerFrame
-          if (performance.now() < glesActiveUntil) return;
-          const scene = parseSceneFrame(arr.subarray(1));
-          if (scene) {
-            if (gpuBackend === "webgpu" && webgpuRenderer) webgpuRenderer.renderScene(scene);
-            else if (webglLayerComp) webglLayerComp.renderScene(scene);
-            fpsCounter++;
+        const ws = new WebSocket(`${wsProto}://${location.host}/ws/graphics?pass=${encodeURIComponent(turnPassword)}`);
+        ws.binaryType = "arraybuffer";
+        gfxWs = ws;
+        ws.onopen = () => {
+          if (session !== currentSession) return;
+          setAuthVisible(false);
+          setStatus("已连接（高速图形 + 触控）");
+          if (glesExecutor) {
+            const caps = new Uint8Array(glesExecutor.probeCapsPayload());
+            const msg = new Uint8Array(1 + 64);
+            msg[0] = 4; // kChGlesCaps
+            msg.set(caps.subarray(8, 72), 1);
+            try { ws.send(msg); } catch (e) {}
           }
-        } else if (ch === 2) { // kChGlesBatch: [ch:1B][flags:1B][payload...]
-          const flags = arr[1];
-          let payload = arr.subarray(2);
-          try {
-            if (flags & 4) {
-              const rawLen = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
-              payload = lz4Decompress(payload.subarray(4), rawLen);
+        };
+        ws.onmessage = (ev) => {
+          if (session !== currentSession || !(ev.data instanceof ArrayBuffer)) return;
+          const arr = new Uint8Array(ev.data);
+          if (arr.length < 2) return;
+          bytesCounter += arr.length;
+          const ch = arr[0];
+          if (ch === 1) { // kChLayerFrame
+            if (performance.now() < glesActiveUntil) return;
+            const scene = parseSceneFrame(arr.subarray(1));
+            if (scene) {
+              if (gpuBackend === "webgpu" && webgpuRenderer) webgpuRenderer.renderScene(scene);
+              else if (webglLayerComp) webglLayerComp.renderScene(scene);
+              fpsCounter++;
             }
-            if ((flags & 8) && glesExecutor) glesExecutor.stats.bs++;
-            if (glesExecutor) glesExecutor.executeBatch(payload);
-          } catch (e) {
-            if (glesExecutor) glesExecutor.stats.lastErr = "WS:" + (e && e.message ? e.message : e);
+          } else if (ch === 2) { // kChGlesBatch: [ch:1B][flags:1B][payload...]
+            const flags = arr[1];
+            let payload = arr.subarray(2);
+            try {
+              if (flags & 4) {
+                const rawLen = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
+                payload = lz4Decompress(payload.subarray(4), rawLen);
+              }
+              if ((flags & 8) && glesExecutor) glesExecutor.stats.bs++;
+              if (glesExecutor) glesExecutor.executeBatch(payload);
+            } catch (e) {
+              if (glesExecutor) glesExecutor.stats.lastErr = "WS:" + (e && e.message ? e.message : e);
+            }
           }
-        }
-      };
-      ws.onclose = () => {
-        if (session !== currentSession) return;
-        if (gfxWs === ws) gfxWs = null;
-      };
+        };
+        ws.onclose = () => {
+          if (session !== currentSession) return;
+          if (gfxWs === ws) gfxWs = null;
+          setTimeout(() => {
+            if (session === currentSession && !gfxWs) openGraphicsWs();
+          }, 1500);
+        };
+      }
+      openGraphicsWs();
 
       const peer = new RTCPeerConnection({
         iceServers: iceServers(),
@@ -2104,24 +2111,30 @@
       const u = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
       const v = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
 
-      let ox = u, oy = v;
+      // 1. Invert any manual CSS rotation to obtain canvas-local normalized coords (cx, cy)
+      let cx = u, cy = v;
       if (rotation === 90) {
-        ox = v;
-        oy = 1 - u;
+        cx = v;
+        cy = 1 - u;
       } else if (rotation === 180) {
-        ox = 1 - u;
-        oy = 1 - v;
+        cx = 1 - u;
+        cy = 1 - v;
       } else if (rotation === 270) {
-        ox = 1 - v;
-        oy = u;
-      } else if (W > H && displayW < displayH) {
-        // Upright landscape GLES surface on portrait physical Android display (ROTATION_90)
-        ox = 1 - v;
-        oy = u;
+        cx = 1 - v;
+        cy = u;
       }
 
-      const x = Math.round(ox * displayW);
-      const y = Math.round(oy * displayH);
+      // 2. If GLES canvas auto-rotated to upright landscape (W > H) while physical Android
+      //    uinput screen is portrait (displayW < displayH, ROTATION_90), invert Android's
+      //    TouchInputMapper 90-degree CCW transform: orientedX = rawY, orientedY = rawW - rawX.
+      let ox = cx, oy = cy;
+      if (W > H && displayW < displayH) {
+        ox = 1 - cy;
+        oy = cx;
+      }
+
+      const x = Math.round(ox * (displayW - 1));
+      const y = Math.round(oy * (displayH - 1));
       return [Math.max(0, Math.min(displayW - 1, x)), Math.max(0, Math.min(displayH - 1, y))];
     }
 

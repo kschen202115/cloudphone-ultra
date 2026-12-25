@@ -92,42 +92,63 @@ struct MinNativeWindow {
 
 constexpr uint32_t kNativeWindowMagic = 0x5f77696eu;  // ANDROID_NATIVE_MAKE_CONSTANT('_','w','i','n')
 
-// Query real ANativeWindow dimensions via ANativeWindow::query vtable (works inside
-// Android 12 vendor linker namespace where dlopen("libandroid.so") is blocked).
+// Query real ANativeWindow dimensions via Android LL-NDK libnativewindow.so
+// (accessible from vendor linker namespace in Android 12) with direct vtable fallback.
 void queryNativeWindowSize(EGLNativeWindowType win, uint32_t& w, uint32_t& h) {
     w = 720;
     h = 1280;
     if (!win) return;
 
-    auto* nw = reinterpret_cast<const MinNativeWindow*>(win);
-    if (nw->magic == kNativeWindowMagic && nw->query) {
-        int nw_w = 0, nw_h = 0;
-        // NATIVE_WINDOW_WIDTH = 0, NATIVE_WINDOW_HEIGHT = 1
-        if (nw->query(nw, 0, &nw_w) == 0 && nw->query(nw, 1, &nw_h) == 0 &&
-            nw_w > 0 && nw_h > 0 && nw_w <= 8192 && nw_h <= 8192) {
-            w = static_cast<uint32_t>(nw_w);
-            h = static_cast<uint32_t>(nw_h);
-            return;
+    using GetDimFn = int32_t (*)(void*);
+    static auto loadSym = [](const char* sym) -> GetDimFn {
+        if (void* p = ::dlsym(RTLD_DEFAULT, sym)) return reinterpret_cast<GetDimFn>(p);
+        static void* lib_nw = ::dlopen("libnativewindow.so", RTLD_LAZY | RTLD_LOCAL);
+        if (lib_nw) {
+            if (void* p = ::dlsym(lib_nw, sym)) return reinterpret_cast<GetDimFn>(p);
         }
-        // Fallback: NATIVE_WINDOW_DEFAULT_WIDTH = 6, NATIVE_WINDOW_DEFAULT_HEIGHT = 7
-        if (nw->query(nw, 6, &nw_w) == 0 && nw->query(nw, 7, &nw_h) == 0 &&
-            nw_w > 0 && nw_h > 0 && nw_w <= 8192 && nw_h <= 8192) {
+        static void* lib_and = ::dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
+        if (lib_and) {
+            if (void* p = ::dlsym(lib_and, sym)) return reinterpret_cast<GetDimFn>(p);
+        }
+        return nullptr;
+    };
+    static GetDimFn fn_w = loadSym("ANativeWindow_getWidth");
+    static GetDimFn fn_h = loadSym("ANativeWindow_getHeight");
+
+    int32_t nw_w = 0, nw_h = 0;
+    if (fn_w && fn_h) {
+        nw_w = fn_w(reinterpret_cast<void*>(win));
+        nw_h = fn_h(reinterpret_cast<void*>(win));
+        if (nw_w > 0 && nw_h > 0 && nw_w <= 8192 && nw_h <= 8192) {
             w = static_cast<uint32_t>(nw_w);
             h = static_cast<uint32_t>(nw_h);
             return;
         }
     }
 
-    using GetDimFn = int32_t (*)(void*);
-    static auto fn_w = reinterpret_cast<GetDimFn>(::dlsym(RTLD_DEFAULT, "ANativeWindow_getWidth"));
-    static auto fn_h = reinterpret_cast<GetDimFn>(::dlsym(RTLD_DEFAULT, "ANativeWindow_getHeight"));
-    if (fn_w && fn_h) {
-        int32_t nw_w = fn_w(reinterpret_cast<void*>(win));
-        int32_t nw_h = fn_h(reinterpret_cast<void*>(win));
-        if (nw_w > 0 && nw_h > 0 && nw_w <= 8192 && nw_h <= 8192) {
-            w = static_cast<uint32_t>(nw_w);
-            h = static_cast<uint32_t>(nw_h);
+    auto* nw = reinterpret_cast<const MinNativeWindow*>(win);
+    if (nw->magic == kNativeWindowMagic && nw->query) {
+        int qw = 0, qh = 0;
+        // NATIVE_WINDOW_DEFAULT_WIDTH = 6, NATIVE_WINDOW_DEFAULT_HEIGHT = 7
+        if (nw->query(nw, 6, &qw) == 0 && nw->query(nw, 7, &qh) == 0 &&
+            qw > 0 && qh > 0 && qw <= 8192 && qh <= 8192) {
+            w = static_cast<uint32_t>(qw);
+            h = static_cast<uint32_t>(qh);
+            return;
         }
+        // NATIVE_WINDOW_WIDTH = 0, NATIVE_WINDOW_HEIGHT = 1
+        if (nw->query(nw, 0, &qw) == 0 && nw->query(nw, 1, &qh) == 0 &&
+            qw > 0 && qh > 0 && qw <= 8192 && qh <= 8192) {
+            w = static_cast<uint32_t>(qw);
+            h = static_cast<uint32_t>(qh);
+            return;
+        }
+    }
+
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        gles::logDiag("queryNativeWindowSize fallback 720x1280: win=%p fn_w=%p nw=(%d,%d) magic=0x%x",
+                      win, reinterpret_cast<void*>(fn_w), nw_w, nw_h, nw->magic);
     }
 }
 
@@ -687,6 +708,12 @@ EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     auto& transport = gles::getTransport();
     if (!transport.isConnected()) {
         transport.connectIfNeeded(gles::currentProcessName());
+    }
+    if (w != ctx->surface_w || h != ctx->surface_h) {
+        gles::CmdWriter rw(ctx->cmd_buf);
+        rw.op(gles::OP_SURFACE_RESIZE);
+        rw.u32(w);
+        rw.u32(h);
     }
     ctx->flushSwap(transport, w, h);
 
