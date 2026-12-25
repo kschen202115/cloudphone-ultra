@@ -29,15 +29,15 @@ namespace {
 
 #if defined(__aarch64__) || defined(__x86_64__)
 constexpr const char* kStockEglPaths[] = {
+    "/vendor/lib64/egl/libGLESv2_angle_stock.so",
     "/vendor/lib64/egl/libEGL_swiftshader_stock.so",
     "/vendor/lib64/egl/libEGL_emulation_stock.so",
-    "/vendor/lib64/egl/libEGL_angle_stock.so",
 };
 #else
 constexpr const char* kStockEglPaths[] = {
+    "/vendor/lib/egl/libGLESv2_angle_stock.so",
     "/vendor/lib/egl/libEGL_swiftshader_stock.so",
     "/vendor/lib/egl/libEGL_emulation_stock.so",
-    "/vendor/lib/egl/libEGL_angle_stock.so",
 };
 #endif
 
@@ -59,7 +59,15 @@ void* loadStockEgl() {
 template <typename Fn>
 Fn resolveStock(const char* sym) {
     void* h = loadStockEgl();
-    return h ? reinterpret_cast<Fn>(::dlsym(h, sym)) : nullptr;
+    if (!h) return nullptr;
+    // Direct symbol (SwiftShader / emulation)
+    if (void* p = ::dlsym(h, sym)) return reinterpret_cast<Fn>(p);
+    // ANGLE exports EGL_<Name> inside libGLESv2_angle_stock.so (e.g. eglSwapBuffers -> EGL_SwapBuffers)
+    if (sym[0] == 'e' && sym[1] == 'g' && sym[2] == 'l') {
+        std::string angle_sym = std::string("EGL_") + (sym + 3);
+        if (void* p = ::dlsym(h, angle_sym.c_str())) return reinterpret_cast<Fn>(p);
+    }
+    return nullptr;
 }
 
 // Query ANativeWindow dimensions without adding DT_NEEDED on libandroid.so
