@@ -342,7 +342,8 @@
       ICE_GATHER_TIMEOUT_MS: 3500
     };
 
-    const PAGE_HOST = location.hostname;
+    const URL_PARAMS = new URLSearchParams(location.search);
+    const PAGE_HOST = URL_PARAMS.get("turn_host") || location.hostname;
     const SIGNAL_BASE = location.origin;
 
     const stage = document.getElementById("stage");

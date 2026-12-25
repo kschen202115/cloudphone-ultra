@@ -44,14 +44,16 @@ namespace gles {
 // -----------------------------------------------------------------------------
 class GlesStateTracker {
 public:
-    static constexpr size_t kMaxContextLogBytes = 64 * 1024 * 1024;  // 64 MiB cap
+    static constexpr size_t kMaxContextLogBytes = 24 * 1024 * 1024;  // 24 MiB cap
 
-    // Walk a raw (uncompressed) command stream batch and retain persistent
-    // resource/state commands while skipping transient per-frame draw calls.
+    // Walk a raw (uncompressed) command stream batch and retain ONLY persistent
+    // resource creation/upload commands while dropping transient per-frame
+    // draws, uniforms, and redundant state/bind churn.
     void recordBatch(uint32_t context_id, const uint8_t* data, size_t len) {
         std::lock_guard<std::mutex> lk(mu_);
         CmdReader r(data, len);
         auto& ctx_log = contexts_[context_id];
+        auto& binds = ctx_binds_[context_id];
 
         while (!r.eof()) {
             const size_t cmd_start = r.pos();
@@ -59,16 +61,57 @@ public:
             if (!r.u16(op_raw)) break;
             const auto op = static_cast<GlesOp>(op_raw);
 
-            bool keep = true;
+            bool keep = false;
             if (!skipCommandPayload(r, op, keep)) break;
             const size_t cmd_end = r.pos();
+            const size_t cmd_len = cmd_end - cmd_start;
 
             if (op == OP_DESTROY_CONTEXT) {
                 contexts_.erase(context_id);
+                ctx_binds_.erase(context_id);
                 return;
             }
-            if (keep && cmd_end > cmd_start) {
-                if (ctx_log.size() + (cmd_end - cmd_start) <= kMaxContextLogBytes) {
+
+            // Record latest bindings in-memory without appending per-frame bind churn;
+            // only flush the needed bind right before a persistent resource op.
+            if (op == OP_BIND_BUFFER && cmd_len == 10) {
+                uint32_t tgt = 0, id = 0;
+                std::memcpy(&tgt, data + cmd_start + 2, 4);
+                std::memcpy(&id, data + cmd_start + 6, 4);
+                binds.buf[tgt] = id;
+                continue;
+            }
+            if (op == OP_BIND_TEXTURE && cmd_len == 10) {
+                uint32_t tgt = 0, id = 0;
+                std::memcpy(&tgt, data + cmd_start + 2, 4);
+                std::memcpy(&id, data + cmd_start + 6, 4);
+                binds.tex[tgt] = id;
+                continue;
+            }
+            if (op == OP_BIND_FRAMEBUFFER && cmd_len == 10) {
+                uint32_t tgt = 0, id = 0;
+                std::memcpy(&tgt, data + cmd_start + 2, 4);
+                std::memcpy(&id, data + cmd_start + 6, 4);
+                binds.fbo[tgt] = id;
+                continue;
+            }
+            if (op == OP_BIND_RENDERBUFFER && cmd_len == 10) {
+                uint32_t tgt = 0, id = 0;
+                std::memcpy(&tgt, data + cmd_start + 2, 4);
+                std::memcpy(&id, data + cmd_start + 6, 4);
+                binds.rbo = id;
+                continue;
+            }
+            if (op == OP_BIND_VERTEX_ARRAY && cmd_len == 6) {
+                uint32_t id = 0;
+                std::memcpy(&id, data + cmd_start + 2, 4);
+                binds.vao = id;
+                continue;
+            }
+
+            if (keep && cmd_len > 0) {
+                if (ctx_log.size() + cmd_len + 32 <= kMaxContextLogBytes) {
+                    emitNeededBind(op, data + cmd_start + 2, cmd_len - 2, binds, ctx_log);
                     ctx_log.insert(ctx_log.end(), data + cmd_start, data + cmd_end);
                 }
             }
@@ -78,11 +121,13 @@ public:
     void removeContext(uint32_t context_id) {
         std::lock_guard<std::mutex> lk(mu_);
         contexts_.erase(context_id);
+        ctx_binds_.erase(context_id);
     }
 
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         contexts_.clear();
+        ctx_binds_.clear();
     }
 
     // Build a single uncompressed bootstrap command stream containing all
@@ -150,10 +195,12 @@ private:
 
             case OP_CREATE_SHADER: return r.skip(8);
             case OP_SHADER_SOURCE: return r.u32(u) && r.str(s);
+            case OP_USE_PROGRAM:
+                keep = false;
+                return r.skip(4);
             case OP_COMPILE_SHADER:
             case OP_DELETE_SHADER:
             case OP_CREATE_PROGRAM:
-            case OP_USE_PROGRAM:
             case OP_DELETE_PROGRAM: return r.skip(4);
             case OP_ATTACH_SHADER:
             case OP_DETACH_SHADER: return r.skip(8);
@@ -172,24 +219,31 @@ private:
             case OP_UNIFORM_1FV:
             case OP_UNIFORM_1IV:
             case OP_UNIFORM_1UIV:
+                keep = false;
                 return r.skip(4) && r.u32(n) && r.skip(static_cast<size_t>(n) * 4);
             case OP_UNIFORM_2FV:
             case OP_UNIFORM_2IV:
             case OP_UNIFORM_2UIV:
+                keep = false;
                 return r.skip(4) && r.u32(n) && r.skip(static_cast<size_t>(n) * 8);
             case OP_UNIFORM_3FV:
             case OP_UNIFORM_3IV:
             case OP_UNIFORM_3UIV:
+                keep = false;
                 return r.skip(4) && r.u32(n) && r.skip(static_cast<size_t>(n) * 12);
             case OP_UNIFORM_4FV:
             case OP_UNIFORM_4IV:
             case OP_UNIFORM_4UIV:
+                keep = false;
                 return r.skip(4) && r.u32(n) && r.skip(static_cast<size_t>(n) * 16);
             case OP_UNIFORM_MATRIX_2FV:
+                keep = false;
                 return r.skip(4) && r.u32(n) && r.skip(1) && r.skip(static_cast<size_t>(n) * 16);
             case OP_UNIFORM_MATRIX_3FV:
+                keep = false;
                 return r.skip(4) && r.u32(n) && r.skip(1) && r.skip(static_cast<size_t>(n) * 36);
             case OP_UNIFORM_MATRIX_4FV:
+                keep = false;
                 return r.skip(4) && r.u32(n) && r.skip(1) && r.skip(static_cast<size_t>(n) * 64);
             case OP_UNIFORM_BLOCK_BINDING: return r.skip(12);
 
@@ -242,7 +296,7 @@ private:
                 if (!r.skip(4) || !r.u32(sz) || !r.skip(4) || !r.u8(b)) return false;
                 return b ? r.skip(sz) : true;
             }
-            case OP_BUFFER_SUB_DATA: return r.skip(8) && r.slice(p, n);
+            case OP_BUFFER_SUB_DATA: keep = false; return r.skip(8) && r.slice(p, n);
             case OP_UPLOAD_SCRATCH_VBO:
                 keep = false;
                 return r.skip(18) && r.slice(p, n);
@@ -251,11 +305,7 @@ private:
                 return r.slice(p, n);
 
             case OP_ACTIVE_TEXTURE:
-            case OP_GENERATE_MIPMAP:
             case OP_READ_BUFFER:
-            case OP_BIND_VERTEX_ARRAY:
-            case OP_ENABLE_VERTEX_ATTRIB_ARRAY:
-            case OP_DISABLE_VERTEX_ATTRIB_ARRAY:
             case OP_ENABLE:
             case OP_DISABLE:
             case OP_CLEAR_DEPTHF:
@@ -265,34 +315,40 @@ private:
             case OP_CULL_FACE:
             case OP_FRONT_FACE:
             case OP_STENCIL_MASK:
-            case OP_LINE_WIDTH: return r.skip(4);
+            case OP_LINE_WIDTH:
+                keep = false;
+                return r.skip(4);
+            case OP_GENERATE_MIPMAP:
+            case OP_BIND_VERTEX_ARRAY:
+            case OP_ENABLE_VERTEX_ATTRIB_ARRAY:
+            case OP_DISABLE_VERTEX_ATTRIB_ARRAY: return r.skip(4);
 
             case OP_CLEAR: keep = false; return r.skip(4);
             case OP_CLEAR_BUFFER_FV:
                 keep = false;
                 return r.skip(8) && r.u32(n) && r.skip(static_cast<size_t>(n) * 4);
             case OP_CLEAR_BUFFER_FI: keep = false; return r.skip(16);
-            case OP_COLOR_MASK: return r.skip(4);
-            case OP_DEPTH_MASK: return r.skip(1);
+            case OP_COLOR_MASK: keep = false; return r.skip(4);
+            case OP_DEPTH_MASK: keep = false; return r.skip(1);
 
             case OP_TEX_IMAGE_2D: return r.skip(32) && skipMaybeBlob(r);
             case OP_TEX_SUB_IMAGE_2D: return r.skip(32) && skipMaybeBlob(r);
             case OP_COMPRESSED_TEX_IMAGE_2D: return r.skip(24) && r.slice(p, n);
             case OP_COMPRESSED_TEX_SUB_IMAGE_2D: return r.skip(28) && r.slice(p, n);
             case OP_COPY_TEX_IMAGE_2D:
-            case OP_COPY_TEX_SUB_IMAGE_2D: return r.skip(32);
+            case OP_COPY_TEX_SUB_IMAGE_2D: keep = false; return r.skip(32);
 
             case OP_FRAMEBUFFER_RENDERBUFFER:
-            case OP_RENDERBUFFER_STORAGE:
+            case OP_RENDERBUFFER_STORAGE: return r.skip(16);
             case OP_VIEWPORT:
             case OP_SCISSOR:
             case OP_CLEAR_COLOR:
             case OP_BLEND_FUNC_SEPARATE:
             case OP_BLEND_COLOR:
             case OP_STENCIL_FUNC_SEPARATE:
-            case OP_STENCIL_OP_SEPARATE: return r.skip(16);
+            case OP_STENCIL_OP_SEPARATE: keep = false; return r.skip(16);
 
-            case OP_BLIT_FRAMEBUFFER: return r.skip(40);
+            case OP_BLIT_FRAMEBUFFER: keep = false; return r.skip(40);
             case OP_INVALIDATE_FRAMEBUFFER:
                 keep = false;
                 return r.skip(4) && r.u32(n) && r.skip(static_cast<size_t>(n) * 4);
@@ -311,8 +367,49 @@ private:
         }
     }
 
+    struct BindShadow {
+        std::unordered_map<uint32_t, uint32_t> buf;
+        std::unordered_map<uint32_t, uint32_t> tex;
+        std::unordered_map<uint32_t, uint32_t> fbo;
+        uint32_t rbo = 0;
+        uint32_t vao = 0;
+    };
+
+    static void emitNeededBind(GlesOp op, const uint8_t* args, size_t arg_len,
+                               const BindShadow& b, std::vector<uint8_t>& out) {
+        CmdWriter cw(out);
+        if (op == OP_BUFFER_DATA && arg_len >= 4) {
+            uint32_t tgt = 0;
+            std::memcpy(&tgt, args, 4);
+            auto it = b.buf.find(tgt);
+            if (it != b.buf.end()) { cw.op(OP_BIND_BUFFER); cw.u32(tgt); cw.u32(it->second); }
+        } else if ((op == OP_TEX_IMAGE_2D || op == OP_TEX_SUB_IMAGE_2D ||
+                    op == OP_TEX_STORAGE_2D || op == OP_COMPRESSED_TEX_IMAGE_2D ||
+                    op == OP_COMPRESSED_TEX_SUB_IMAGE_2D || op == OP_TEX_PARAMETER_I ||
+                    op == OP_TEX_PARAMETER_F || op == OP_GENERATE_MIPMAP) && arg_len >= 4) {
+            uint32_t tgt = 0;
+            std::memcpy(&tgt, args, 4);
+            uint32_t bind_tgt = (tgt >= 0x8515 && tgt <= 0x851A) ? 0x8513u : tgt;  // cubemap face -> cubemap
+            auto it = b.tex.find(bind_tgt);
+            if (it != b.tex.end()) { cw.op(OP_BIND_TEXTURE); cw.u32(bind_tgt); cw.u32(it->second); }
+        } else if ((op == OP_FRAMEBUFFER_TEXTURE_2D || op == OP_FRAMEBUFFER_RENDERBUFFER) && arg_len >= 4) {
+            uint32_t tgt = 0;
+            std::memcpy(&tgt, args, 4);
+            auto it = b.fbo.find(tgt);
+            if (it != b.fbo.end()) { cw.op(OP_BIND_FRAMEBUFFER); cw.u32(tgt); cw.u32(it->second); }
+        } else if (op == OP_RENDERBUFFER_STORAGE || op == OP_RENDERBUFFER_STORAGE_MULTISAMPLE) {
+            if (b.rbo) { cw.op(OP_BIND_RENDERBUFFER); cw.u32(0x8D41u); cw.u32(b.rbo); }
+        } else if (op == OP_VERTEX_ATTRIB_POINTER || op == OP_VERTEX_ATTRIB_IPOINTER ||
+                   op == OP_ENABLE_VERTEX_ATTRIB_ARRAY || op == OP_DISABLE_VERTEX_ATTRIB_ARRAY) {
+            cw.op(OP_BIND_VERTEX_ARRAY); cw.u32(b.vao);
+            auto it = b.buf.find(0x8892u);
+            if (it != b.buf.end()) { cw.op(OP_BIND_BUFFER); cw.u32(0x8892u); cw.u32(it->second); }
+        }
+    }
+
     mutable std::mutex mu_;
     std::map<uint32_t, std::vector<uint8_t>> contexts_;
+    std::map<uint32_t, BindShadow> ctx_binds_;
 };
 
 // -----------------------------------------------------------------------------
@@ -500,6 +597,11 @@ private:
             }
         }
 
+        // Backpressure guard for live frames (never drop bootstrap; pace live frames cleanly)
+        if (!is_bootstrap && buffered_fn_ && buffered_fn_() > 8u * 1024u * 1024u) {
+            return;
+        }
+
         size_t off = 0;
         std::vector<uint8_t> chunk;
         while (off < tx_len || (tx_len == 0 && off == 0)) {
@@ -516,7 +618,7 @@ private:
             chunk.resize(sizeof(ch) + n);
             std::memcpy(chunk.data(), &ch, sizeof(ch));
             if (n > 0) std::memcpy(chunk.data() + sizeof(ch), tx_ptr + off, n);
-            send_fn_(chunk.data(), chunk.size());
+            if (!send_fn_(chunk.data(), chunk.size())) break;
             bytes_total_.fetch_add(chunk.size(), std::memory_order_relaxed);
             off += n;
             if (tx_len == 0) break;
