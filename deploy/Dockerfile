@@ -19,6 +19,7 @@ COPY --chmod=644 artifacts/libGLESv2_cloudphone64.so /vendor/lib64/egl/libGLESv2
 COPY --chmod=644 artifacts/libEGL_cloudphone32.so /vendor/lib/egl/libEGL_cloudphone.so
 COPY --chmod=644 artifacts/libGLESv2_cloudphone32.so /vendor/lib/egl/libGLESv2_cloudphone.so
 
+SHELL ["/system/bin/sh", "-c"]
 RUN set -eux; \
     for dir in /vendor/lib64/egl /vendor/lib/egl; do \
       for suffix in swiftshader emulation angle; do \

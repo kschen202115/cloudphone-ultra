@@ -248,14 +248,26 @@ if [ "$(stat -c %s "${SHM_FILE}" 2>/dev/null || echo 0)" -lt "${SHM_SIZE}" ]; th
 fi
 chmod 666 "${SHM_FILE}"
 echo "pre-created ${SHM_FILE} ($(stat -c %s "${SHM_FILE}") bytes, mode 666)"
+
+LAYER_SHM_FILE="${DATA_DIR}/local/tmp/hwc_layers.shm"
+LAYER_SLOT_SIZE=$(( ((262144 + REDROID_W * REDROID_H * 16 + 63) / 64) * 64 ))
+LAYER_SHM_SIZE=$(( 4096 + 4 * LAYER_SLOT_SIZE ))
+if [ ! -e "${LAYER_SHM_FILE}" ] || [ "$(stat -c %s "${LAYER_SHM_FILE}" 2>/dev/null || echo 0)" -lt "${LAYER_SHM_SIZE}" ]; then
+    truncate -s "${LAYER_SHM_SIZE}" "${LAYER_SHM_FILE}"
+fi
+chmod 666 "${LAYER_SHM_FILE}"
+echo "pre-created ${LAYER_SHM_FILE} ($(stat -c %s "${LAYER_SHM_FILE}") bytes, mode 666)"
+
 cat >/etc/cloudphone/agent.env <<EOF
 CLOUDPHONE_SHM=${DATA_DIR}/local/tmp/hwc_fb.shm
 CLOUDPHONE_SOCK=${DATA_DIR}/local/tmp/hwc_notify.sock
+CLOUDPHONE_LAYER_SHM=${DATA_DIR}/local/tmp/hwc_layers.shm
+CLOUDPHONE_GLES_SOCK=${DATA_DIR}/local/tmp/gles_offload.sock
 CLOUDPHONE_AUDIO_SOCK=${DATA_DIR}/local/tmp/audio_pcm.sock
 CLOUDPHONE_WIDTH=${REDROID_W}
 CLOUDPHONE_HEIGHT=${REDROID_H}
-CLOUDPHONE_LISTEN=0.0.0.0
-CLOUDPHONE_PORT=8080
+CLOUDPHONE_LISTEN=127.0.0.1
+CLOUDPHONE_PORT=8081
 CLOUDPHONE_INDEX=/opt/cloudphone/index.html
 CLOUDPHONE_STUN=stun:stun.l.google.com:19302
 CLOUDPHONE_TURN_HOST=127.0.0.1
